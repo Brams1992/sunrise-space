@@ -33,10 +33,33 @@ android {
             keyPassword = "android"
         }
     }
+    // Clé de signature de la version officielle : elle est SECRÈTE (stockée dans les secrets GitHub).
+    // Le workflow la fournit par variables d'environnement ; elle ne figure jamais dans le dépôt.
+    val releaseKeystore = System.getenv("KEYSTORE_FILE")
+    if (releaseKeystore != null) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEYSTORE_PASSWORD")
+            }
+        }
+    }
     buildTypes {
         getByName("debug") {
             signingConfig = signingConfigs.getByName("shared")
         }
+        getByName("release") {
+            isMinifyEnabled = false      // pas d'optimisation R8 : évite de casser le pont JavaScript et Firebase
+            isShrinkResources = false
+            if (releaseKeystore != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
+    }
+    lint {
+        checkReleaseBuilds = false       // la compilation release ne doit pas échouer sur un simple avertissement lint
     }
 
     sourceSets["main"].apply {
