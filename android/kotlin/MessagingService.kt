@@ -7,7 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
-import android.media.RingtoneManager
+import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.google.firebase.messaging.FirebaseMessagingService
@@ -27,13 +27,15 @@ object Prefs {
 
 /** Notifications : « sonnerie d'appel » pour les demandes de course, notification normale pour le reste. */
 object Notifier {
-    const val CH_RING = "ride_requests_v1"
+    const val CH_RING = "ride_requests_v2"          // v2 : sonnerie personnalisée (Android ne permet pas de changer le son d'un canal existant)
+    private const val CH_RING_OLD = "ride_requests_v1"
     const val CH_INFO = "info_v1"
     private const val RING_MS = 40_000L   // la sonnerie dure 40 secondes, ou jusqu'à l'ouverture de l'application
 
     fun ensureChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
-        val ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        nm.deleteNotificationChannel(CH_RING_OLD)
+        val ringtone = Uri.parse("android.resource://${ctx.packageName}/${R.raw.sonnerie_course}")
         val ring = NotificationChannel(CH_RING, ctx.getString(R.string.channel_ring), NotificationManager.IMPORTANCE_HIGH).apply {
             description = ctx.getString(R.string.channel_ring_desc)
             setSound(
