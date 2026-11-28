@@ -1,0 +1,68 @@
+name: Créer la clé de signature Android
+
+# À lancer UNE SEULE FOIS. La clé créée sert à signer toutes les versions de l'application.
+# Si vous la perdez, les utilisateurs devront désinstaller puis réinstaller l'application.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmer:
+        description: "Tapez OUI pour créer la clé"
+        required: true
+        default: ""
+
+jobs:
+  cle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Vérifier la demande
+        env:
+          CONFIRMER: ${{ github.event.inputs.confirmer }}
+          EXISTANT: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ "$CONFIRMER" != "OUI" ]; then
+            echo "::error::Tapez OUI dans le champ « confirmer »."
+            exit 1
+          fi
+          if [ -n "$EXISTANT" ]; then
+            echo "::error::Une clé existe déjà (secret ANDROID_KEYSTORE_BASE64). En créer une autre empêcherait la mise à jour des applications installées. Supprimez d'abord ce secret si c'est voulu."
+            exit 1
+          fi
+
+      - name: Créer la clé
+        run: |
+          mkdir cle
+          PASS=$(openssl rand -hex 16)
+          ALIAS=sunrise
+          keytool -genkeypair -v -storetype PKCS12 \
+            -keystore cle/sunrise-release.keystore \
+            -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$PASS" -keypass "$PASS" \
+            -dname "CN=Sunrise Space, O=Sunrise Space, C=CI" > /dev/null
+          {
+            echo "Créez ces 3 secrets dans GitHub (Settings > Secrets and variables > Actions > New repository secret) :"
+            echo
+            echo "ANDROID_KEY_ALIAS"
+            echo "$ALIAS"
+            echo
+            echo "ANDROID_KEYSTORE_PASSWORD"
+            echo "$PASS"
+            echo
+            echo "ANDROID_KEYSTORE_BASE64"
+            base64 -w0 cle/sunrise-release.keystore
+            echo
+          } > cle/SECRETS.txt
+          {
+            echo "### Clé créée"
+            echo "Empreintes publiques (utiles pour Firebase et la console développeur Android) :"
+            echo '```'
+            keytool -list -v -keystore cle/sunrise-release.keystore -storepass "$PASS" | grep -E "SHA1:|SHA256:"
+            echo '```'
+            echo "Téléchargez l'artefact **cle-de-signature** en bas de cette page, ouvrez SECRETS.txt et créez les 3 secrets."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cle-de-signature
+          path: cle/
+          retention-days: 1
