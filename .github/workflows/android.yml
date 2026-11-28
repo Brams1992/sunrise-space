@@ -23,7 +23,7 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Installer les fichiers Android envoyés (première fois seulement)
         run: |
@@ -44,7 +44,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -52,24 +52,71 @@ jobs:
       - name: Préparer Android (licences et plateforme 36)
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0" > /dev/null || true
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: "8.11.1"
 
-      - name: Construire l'APK
+      - name: Préparer la clé de signature
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ]; then
+            echo "::error::Clé de signature absente. Lancez le workflow « Créer la clé de signature Android », puis ajoutez les 3 secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD et ANDROID_KEY_ALIAS."
+            exit 1
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+
+      - name: Construire l'APK (version release signée)
         env:
           VERSION_CODE: ${{ github.run_number }}
-        run: gradle -p android assembleDebug --no-daemon --stacktrace
+          KEYSTORE_FILE: ${{ runner.temp }}/release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -o pipefail
+          gradle -p android assembleRelease --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
 
-      - uses: actions/upload-artifact@v4
+      - name: Supprimer la clé temporaire
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+
+      - name: Afficher la cause de l'échec
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            {
+              echo "### Cause de l'échec de la construction"
+              echo '```'
+              grep -nE '^e: |error:|What went wrong|Execution failed|Caused by|Could not|requires' -A3 build.log | head -80
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^e: |What went wrong' -A2 build.log | head -12 | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+
+      - name: Vérifier la signature de l'APK
+        run: |
+          APK=$(ls android/build/outputs/apk/release/*.apk | head -1)
+          case "$APK" in *unsigned*) echo "::error::L'APK n'est pas signé."; exit 1;; esac
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | tee sign.log
+          {
+            echo "### Signature de l'APK"
+            echo '```'
+            grep -E "SHA-(1|256) digest" sign.log | head -2
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
         with:
           name: sunrise-space-apk
-          path: android/build/outputs/apk/debug/*.apk
+          path: android/build/outputs/apk/release/*.apk
 
       - name: Préparer le fichier à partager
-        run: cp android/build/outputs/apk/debug/*.apk sunrise-space.apk
+        run: cp android/build/outputs/apk/release/*.apk sunrise-space.apk
 
       - name: Envoyer la mise à jour au serveur
         env:
