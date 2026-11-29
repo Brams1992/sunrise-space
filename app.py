@@ -1402,11 +1402,11 @@ def fcm_tokens_by_user(db, user_ids):
     return out
 
 
-def fcm_stop(db, user_ids, rid):
-    """La demande est prise ou annulée : on coupe la sonnerie sur les téléphones Android."""
+def fcm_stop(db, user_ids, rid, tag=None):
+    """La demande est prise ou annulée (ou l'appel a pris fin) : on coupe la sonnerie sur les téléphones Android."""
     tokens = [t for lst in fcm_tokens_by_user(db, user_ids).values() for t in lst]
     if tokens:
-        _fcm_deliver(tokens, {"type": "stop", "tag": f"req-{rid}"}, 60)
+        _fcm_deliver(tokens, {"type": "stop", "tag": tag or f"req-{rid}"}, 60)
 
 
 def notify_users(db, user_ids, title, body_text, tag=None, urgent=False):
@@ -1418,7 +1418,7 @@ def notify_users(db, user_ids, title, body_text, tag=None, urgent=False):
     sent = 0
     tokens = [t for lst in by_user.values() for t in lst]
     if tokens:
-        ring = bool(urgent and (tag or "").startswith("req-"))   # sonnerie d'appel seulement pour les demandes de course
+        ring = bool(urgent and ((tag or "").startswith("req-") or tag == "call"))   # sonnerie d'appel : demandes de course et appels entrants
         _fcm_deliver(tokens, {"type": "ring" if ring else "notify", "title": title, "body": body_text, "tag": tag or "sunrise"},
                      60 if ring else 1800)
         sent += len(tokens)
@@ -1882,6 +1882,7 @@ def call_accept(cid):
     db.execute("INSERT INTO call_signals(call_id,sender_id,kind,payload,created_at) VALUES(?,?,?,?,?)",
                (cid, g.user["id"], "answer", answer, ts()))
     db.commit()
+    fcm_stop(db, [g.user["id"]], 0, tag="call")      # l'appel est décroché : on coupe la sonnerie du téléphone
     return jsonify({"ok": True})
 
 
@@ -1917,6 +1918,8 @@ def call_end(cid):
         status = "declined" if (c["status"] == "ringing" and c["callee_id"] == g.user["id"]) else "ended"
         db.execute("UPDATE calls SET status=?, ended_at=? WHERE id=?", (status, ts(), cid))
         db.commit()
+        if c["status"] == "ringing":
+            fcm_stop(db, [c["callee_id"]], 0, tag="call")   # l'appelant a raccroché ou l'appel est refusé : la sonnerie s'arrête
     return jsonify({"ok": True})
 
 
