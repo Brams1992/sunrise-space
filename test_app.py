@@ -971,8 +971,21 @@ class TestSunrise(Base):
             self.assertEqual(r["results"][0]["label"], "Marché de Cocody, Abidjan")
             self.call("get", f"/api/geocode?q=Marché%20Cocody&lat={ABIDJAN[0]}&lng={ABIDJAN[1]}", client)       # même question : mémoire
             self.assertEqual(len(calls), 1)
-            self.assertTrue(self.call("get", "/api/geocode?q=Gare%20routière", client).get_json().get("busy"))   # trop vite : on attend
+            self.assertTrue(self.call("get", f"/api/geocode?q=Gare%20routière&lat={ABIDJAN[0]}&lng={ABIDJAN[1]}", client).get_json().get("busy"))   # trop vite : on attend
             self.assertEqual(self.call("get", "/api/geocode?q=Marché", drv).status_code, 403)
+            # client à Korhogo : un lieu d'Abidjan n'est jamais proposé, les lieux proches passent en premier
+            sunrise._geo_last[0] = 0
+            sunrise._nominatim = lambda q, lat, lng: [
+                {"label": "Marché de Cocody, Abidjan", "lat": 5.36, "lng": -3.98},
+                {"label": "Grand marché, Korhogo", "lat": 9.46, "lng": -5.63},
+                {"label": "Marché Haoussa, Korhogo", "lat": 9.4600, "lng": -5.6500}]
+            sunrise._geo_last[0] = 0
+            r = self.call("get", "/api/geocode?q=Marché%20sans%20position", client).get_json()   # sans position : pas de recherche
+            self.assertTrue(r.get("needs_position") and r["results"] == [])
+            sunrise._geo_last[0] = 0
+            r = self.call("get", "/api/geocode?q=Marché%20Korhogo&lat=9.4580&lng=-5.6297", client).get_json()
+            self.assertEqual([x["label"] for x in r["results"]], ["Grand marché, Korhogo", "Marché Haoussa, Korhogo"])
+            self.assertTrue(all(x["km"] < 5 for x in r["results"]))
         finally:
             sunrise._nominatim = original
         # destination invalide / trop loin

@@ -1422,11 +1422,15 @@ async function clientRequest() {
       if (q.length < 3) { box.hidden = true; return; }
       timer = setTimeout(async () => {
         try {
-          const p = state.pos;
-          const r = await api(`/api/geocode?q=${encodeURIComponent(q)}${p ? `&lat=${p.lat}&lng=${p.lng}` : ''}`);
+          let p = state.pos;
+          if (!p) {   // les suggestions dépendent de la position : on la demande d'abord (GPS), jamais de recherche sur tout le pays
+            try { p = { ...(await getPosition({ timeout: 8000 })), source: 'gps' }; setPos(p); } catch { /* refusé ou introuvable */ }
+          }
+          if (!p) { box.innerHTML = '<p class="tiny muted">Activez le GPS ou choisissez votre commune pour voir les lieux près de vous.</p>'; box._res = []; box.hidden = false; return; }
+          const r = await api(`/api/geocode?q=${encodeURIComponent(q)}&lat=${p.lat}&lng=${p.lng}`);
           if (inp.value.trim() !== q) return;
           box._res = r.results || [];
-          box.innerHTML = box._res.map((x, i) => `<button type="button" class="sug" data-i="${i}">📍 ${esc(x.label)}</button>`).join('');
+          box.innerHTML = box._res.map((x, i) => `<button type="button" class="sug" data-i="${i}">📍 ${esc(x.label)}${x.km != null ? ` <span class="tiny muted">· ${fmtDist(x.km)}</span>` : ''}</button>`).join('');
           box.hidden = !box._res.length;
         } catch { /* la saisie libre reste possible */ }
       }, 600);
@@ -1443,11 +1447,11 @@ async function clientRequest() {
 
   function pickOnMap() {
     if (!window.L) { toast('La carte est indisponible pour le moment. Tapez le nom du lieu.', 'bad'); return; }
-    const start = destPick || state.pos || { lat: 5.36, lng: -4.0083 };
+    const start = destPick || state.pos || { lat: 7.54, lng: -5.55 };   // sans position : centre de la Côte d'Ivoire
     const m = modal(`<h2>Choisir la destination</h2><p class="muted tiny">Touchez la carte à l'endroit où vous allez, puis confirmez.</p>
       <div id="pickmap" class="map" style="height:52vh"></div>
       <div class="row"><button class="btn btn-ghost grow" id="pk-cancel">Annuler</button><button class="btn grow" id="pk-ok" disabled>Confirmer ce lieu</button></div>`);
-    const map = L.map('pickmap').setView([start.lat, start.lng], destPick ? 16 : 14);
+    const map = L.map('pickmap').setView([start.lat, start.lng], destPick ? 16 : (state.pos ? 14 : 7));
     addBase(map);
     setTimeout(() => map.invalidateSize(), 200);
     let mk = null, pick = destPick;

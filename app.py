@@ -2076,17 +2076,29 @@ _geo_cache = {}
 _geo_last = [0.0]
 
 
+GEO_RADII_DEG = (0.25, 0.8, 2.5)   # ≈ 28 km, puis 90 km, puis 280 km autour du client : le plus proche d'abord
+GEO_MAX_KM = MAX_TRIP_KM           # au-delà de la distance maximale d'une course, un lieu n'est jamais proposé
+
+
 def _nominatim(q, lat, lng):
-    """Recherche de lieux (OpenStreetMap / Nominatim), limitée à la Côte d'Ivoire, autour de la position du client."""
-    d = 0.5
-    params = {"format": "jsonv2", "q": q, "countrycodes": "ci", "limit": "6", "accept-language": "fr"}
-    if lat is not None:
-        params.update(viewbox=f"{lng - d},{lat + d},{lng + d},{lat - d}")
-    url = "https://nominatim.openstreetmap.org/search?" + urlencode(params)
-    req = urllib.request.Request(url, headers={"User-Agent": "SunriseSpace/1.0 (recherche de destination)"})
-    with urllib.request.urlopen(req, timeout=6) as resp:
-        data = json.loads(resp.read().decode())
-    return [{"label": ", ".join(x.get("display_name", "").split(", ")[:3]), "lat": float(x["lat"]), "lng": float(x["lon"])} for x in data]
+    """Recherche de lieux (OpenStreetMap / Nominatim), limitée à la Côte d'Ivoire.
+    Avec une position : recherche STRICTEMENT dans une zone autour du client (bounded=1), d'abord proche puis un peu plus large."""
+    def query(extra):
+        params = {"format": "jsonv2", "q": q, "countrycodes": "ci", "limit": "8", "accept-language": "fr"}
+        params.update(extra)
+        url = "https://nominatim.openstreetmap.org/search?" + urlencode(params)
+        req = urllib.request.Request(url, headers={"User-Agent": "SunriseSpace/1.0 (recherche de destination)"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return json.loads(resp.read().decode())
+
+    def fmt(x):
+        return {"label": ", ".join(x.get("display_name", "").split(", ")[:3]), "lat": float(x["lat"]), "lng": float(x["lon"])}
+
+    for d in GEO_RADII_DEG:
+        data = query({"viewbox": f"{lng - d},{lat + d},{lng + d},{lat - d}", "bounded": "1"})
+        if data:
+            return [fmt(x) for x in data]
+    return []
 
 
 @app.get("/api/geocode")
@@ -2099,7 +2111,14 @@ def geocode():
         lat, lng = float(request.args.get("lat")), float(request.args.get("lng"))
     except (TypeError, ValueError):
         lat = lng = None
-    key = (q.lower(), round(lat, 1) if lat is not None else None, round(lng, 1) if lng is not None else None)
+    if lat is None or not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        # pas de position dans la requête : on prend la dernière position connue du client (moins de 12 h)
+        row = get_db().execute("SELECT lat,lng,at FROM user_positions WHERE user_id=?", (g.user["id"],)).fetchone()
+        if row and row["at"] and row["at"] >= ts(now() - timedelta(hours=12)):
+            lat, lng = row["lat"], row["lng"]
+        else:   # jamais de recherche à l'aveugle sur tout le pays : sans position, pas de suggestions
+            return jsonify({"results": [], "needs_position": True})
+    key = (q.lower(), round(lat, 1), round(lng, 1))
     hit = _geo_cache.get(key)
     if hit and time.time() - hit[0] < 3600:
         return jsonify({"results": hit[1]})
@@ -2110,6 +2129,9 @@ def geocode():
         results = _nominatim(q, lat, lng)
     except Exception:
         return jsonify({"results": [], "unavailable": True})
+    for x in results:   # sécurité : on ne garde que les lieux proches de la position, du plus proche au plus loin
+        x["km"] = round(haversine_km(lat, lng, x["lat"], x["lng"]), 1)
+    results = sorted((x for x in results if x["km"] <= GEO_MAX_KM), key=lambda x: x["km"])[:6]
     if len(_geo_cache) > 500:
         _geo_cache.clear()
     _geo_cache[key] = (time.time(), results)
