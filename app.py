@@ -254,6 +254,55 @@ CREATE TABLE IF NOT EXISTS message_files(
   kind TEXT NOT NULL, mime TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL,
   data BLOB, state TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wallet_tx(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  balance_after INTEGER NOT NULL,
+  ref_id INTEGER,
+  note TEXT,
+  by_admin_id INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS topup_requests(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  amount INTEGER NOT NULL,
+  reference TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','cancelled')),
+  admin_note TEXT,
+  decided_by INTEGER,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS withdrawal_requests(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  amount INTEGER NOT NULL,
+  details TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','paid','rejected','cancelled')),
+  admin_note TEXT,
+  decided_by INTEGER,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS ride_payments(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id INTEGER NOT NULL,
+  proposer_id INTEGER NOT NULL,
+  payer_id INTEGER NOT NULL,
+  payee_id INTEGER NOT NULL,
+  amount INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','accepted','declined','cancelled')),
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_wtx_user ON wallet_tx(user_id, id);
+CREATE INDEX IF NOT EXISTS idx_topup_status ON topup_requests(status, id);
+CREATE INDEX IF NOT EXISTS idx_wd_status ON withdrawal_requests(status, id);
+CREATE INDEX IF NOT EXISTS idx_pay_req ON ride_payments(request_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pay_accepted ON ride_payments(request_id) WHERE status='accepted';
 CREATE INDEX IF NOT EXISTS idx_drivers_search ON drivers(approval, availability);
 CREATE INDEX IF NOT EXISTS idx_req_status ON ride_requests(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_req_client ON ride_requests(client_id, status);
@@ -378,6 +427,7 @@ def init_db(create_admin=True):
         ensure_column(db, "users", "must_change_password", "INTEGER NOT NULL DEFAULT 0")
         ensure_column(db, "users", "staff_scope", "TEXT")
         ensure_column(db, "users", "last_seen_at", "TEXT")
+        ensure_column(db, "users", "balance", "INTEGER NOT NULL DEFAULT 0")
         ensure_column(db, "login_history", "ip", "TEXT")
         ensure_column(db, "login_history", "device", "TEXT")
         ensure_column(db, "login_history", "kind", "TEXT NOT NULL DEFAULT 'login'")
@@ -1134,8 +1184,10 @@ def driver_history():
            WHERE r.driver_id=? ORDER BY r.id DESC LIMIT 200""", (g.user["id"],)).fetchall()
     day, week = ts(now() - timedelta(days=1)), ts(now() - timedelta(days=7))
     items, done = [], [r for r in rows if r["status"] == "completed"]
+    pays = pay_summaries(db, [r["id"] for r in done], g.user["id"])
     for r in rows:
         items.append({
+            "payment": pays.get(r["id"]),
             "id": r["id"], "status": r["status"], "client_name": r["client_name"],
             "pickup_text": r["pickup_text"], "destination_text": r["destination_text"],
             "vehicle_type": r["vehicle_type"], "rating": r["rating"],
@@ -1702,6 +1754,8 @@ def serialize_request_for_client(db, r):
         "vehicle_type": r["vehicle_type"], "driver": None, "rating": r["rating"],
         "dest_lat": r["dest_lat"], "dest_lng": r["dest_lng"],
     }
+    if r["status"] == "completed" and r["driver_id"]:
+        out["payment"] = pay_summary(db, r["id"], r["client_id"])
     if r["driver_id"] and r["status"] in ("accepted", "completed"):
         d = db.execute(
             """SELECT u.id, u.name, d.plate, d.vehicle_type, d.moto_model, d.lat, d.lng, d.location_at
@@ -2176,6 +2230,481 @@ def complete_request(rid):
     nxt = driver_rides(db, r["driver_id"])
     if nxt and r["id"] < 10**12:   # la course suivante devient la course en cours : son client est prévenu
         notify_users(db, [nxt[0]["client_id"]], "🏍️ Votre chauffeur arrive", "Il a terminé sa course précédente et vient maintenant vous chercher.", tag=f"next-{nxt[0]['id']}")
+    return jsonify({"ok": True})
+
+
+# --- Portefeuille (solde Sunrise) ------------------------------------------------
+# Le solde est un montant entier en FCFA gardé dans users.balance. CHAQUE mouvement est écrit dans wallet_tx
+# (registre jamais modifié) dans la même transaction : le solde = la somme du registre. Seul l'administrateur
+# crédite un compte. Un client règle une course avec son solde, le chauffeur reçoit le montant en entier (aucune commission).
+# L'argent réel (mobile money) circule HORS de l'application : l'administrateur reçoit puis envoie, et valide ici.
+WALLET_MIN = 100               # plus petit montant d'une recharge ou d'un paiement (FCFA)
+WALLET_MAX = 5_000_000         # plus grand montant d'une opération
+WITHDRAW_MIN = 1_000           # plus petit retrait
+PAY_WINDOW_DAYS = 7            # on peut régler une course jusqu'à 7 jours après sa fin
+MAX_PENDING = 3                # demandes de recharge ou de retrait en attente en même temps
+MAX_PROPOSALS = 10             # propositions de montant pour une même course
+
+WALLET_LABELS = {
+    "topup": "Recharge", "admin_credit": "Crédit de l'administrateur", "admin_debit": "Débit de l'administrateur",
+    "ride_pay": "Paiement d'une course", "ride_receive": "Course reçue",
+    "withdraw_hold": "Demande de retrait", "withdraw_refund": "Retrait annulé : montant rendu",
+}
+
+
+class WalletError(Exception):
+    """Opération refusée (solde insuffisant, montant invalide…). Le message est lisible par la personne."""
+
+
+def fcfa(n):
+    return f"{int(n):,}".replace(",", " ") + " FCFA"
+
+
+def parse_amount(value, lo=WALLET_MIN, hi=WALLET_MAX):
+    """Montant entier en FCFA, ou None s'il est invalide (texte, décimal, négatif, trop petit ou trop grand)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        value = int(value) if value.is_integer() else None
+    elif isinstance(value, str):
+        txt = value.replace(" ", "").replace("\u202f", "").replace("\xa0", "")
+        value = int(txt) if txt.isdigit() and len(txt) <= 12 else None
+    if not isinstance(value, int) or value < lo or value > hi:
+        return None
+    return value
+
+
+def wallet_apply(db, user_id, delta, kind, ref_id=None, note=None, admin_id=None):
+    """Modifie un solde ET écrit sa ligne dans le registre. Sans commit : l'appelant valide ou annule tout ensemble.
+    Le solde ne peut jamais devenir négatif (la condition est dans la requête, donc sûre même en cas de clics simultanés)."""
+    if isinstance(delta, bool) or not isinstance(delta, int) or delta == 0:
+        raise WalletError("Montant invalide.")
+    cur = db.execute("UPDATE users SET balance = balance + ? WHERE id=? AND balance + ? >= 0", (delta, user_id, delta))
+    if cur.rowcount != 1:
+        if db.execute("SELECT 1 FROM users WHERE id=?", (user_id,)).fetchone():
+            raise WalletError("Solde insuffisant.")
+        raise WalletError("Compte introuvable.")
+    bal = db.execute("SELECT balance FROM users WHERE id=?", (user_id,)).fetchone()[0]
+    db.execute("INSERT INTO wallet_tx(user_id,kind,amount,balance_after,ref_id,note,by_admin_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+               (user_id, kind, delta, bal, ref_id, clean(note, 200) if note else None, admin_id, ts()))
+    return bal
+
+
+def wallet_balance(db, uid):
+    row = db.execute("SELECT balance FROM users WHERE id=?", (uid,)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def wallet_blocker(db, uid, mine):
+    """Message si ce compte ne peut pas être supprimé à cause d'argent qu'il détient ; sinon None."""
+    bal = wallet_balance(db, uid)
+    if bal > 0:
+        if mine:
+            return f"Votre solde est de {fcfa(bal)}. Utilisez-le ou demandez un retrait (chauffeur) avant de supprimer votre compte."
+        return f"Ce compte a encore un solde de {fcfa(bal)} : débitez-le d'abord (onglet Finances)."
+    if db.execute("SELECT 1 FROM withdrawal_requests WHERE user_id=? AND status='pending'", (uid,)).fetchone():
+        return "Une demande de retrait est en cours : attendez sa validation avant de supprimer le compte."
+    return None
+
+
+def tx_view(r):
+    return {"id": r["id"], "kind": r["kind"], "label": WALLET_LABELS.get(r["kind"], r["kind"]), "amount": r["amount"],
+            "balance_after": r["balance_after"], "note": r["note"], "created_at": r["created_at"]}
+
+
+def pay_summaries(db, rids, uid):
+    """Pour chaque course : le paiement réglé, sinon la dernière proposition en attente (vu par la personne uid)."""
+    rids = [int(i) for i in rids]
+    out = {}
+    if not rids:
+        return out
+    marks = ",".join("?" * len(rids))
+    rows = db.execute(f"SELECT * FROM ride_payments WHERE request_id IN ({marks}) AND status IN ('accepted','pending') ORDER BY id", rids).fetchall()
+    for p in rows:
+        cur = out.get(p["request_id"])
+        if cur and cur["status"] == "accepted":
+            continue
+        out[p["request_id"]] = {"id": p["id"], "amount": p["amount"], "status": p["status"], "mine": p["proposer_id"] == uid}
+    return out
+
+
+def pay_summary(db, rid, uid):
+    return pay_summaries(db, [rid], uid).get(rid)
+
+
+def other_name(db, uid):
+    row = db.execute("SELECT name FROM users WHERE id=?", (uid,)).fetchone()
+    return row["name"] if row else "—"
+
+
+@app.get("/api/wallet")
+@auth_required("client", "driver")
+def wallet_me():
+    db = get_db()
+    uid = g.user["id"]
+    out = {"balance": wallet_balance(db, uid), "role": g.user["role"],
+           "min": WALLET_MIN, "withdraw_min": WITHDRAW_MIN, "max": WALLET_MAX,
+           "help": get_setting(db, "topup_help") or ""}
+    out["transactions"] = [tx_view(r) for r in db.execute(
+        "SELECT * FROM wallet_tx WHERE user_id=? ORDER BY id DESC LIMIT 40", (uid,)).fetchall()]
+    pays = db.execute(
+        """SELECT p.*, r.destination_text FROM ride_payments p JOIN ride_requests r ON r.id=p.request_id
+           WHERE (p.payer_id=? OR p.payee_id=?) AND p.status='pending' ORDER BY p.id DESC LIMIT 20""", (uid, uid)).fetchall()
+    to_confirm, waiting = [], []
+    for p in pays:
+        peer = p["payee_id"] if uid == p["payer_id"] else p["payer_id"]
+        item = {"id": p["id"], "request_id": p["request_id"], "amount": p["amount"], "other_name": other_name(db, peer),
+                "destination": p["destination_text"], "created_at": p["created_at"]}
+        (waiting if p["proposer_id"] == uid else to_confirm).append(item)
+    out["to_confirm"], out["waiting"] = to_confirm, waiting
+    if g.user["role"] == "client":
+        out["requests"] = [dict(r) for r in db.execute(
+            "SELECT id, amount, reference, status, admin_note, created_at FROM topup_requests WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()]
+    else:
+        out["requests"] = [dict(r) for r in db.execute(
+            "SELECT id, amount, details, status, admin_note, created_at FROM withdrawal_requests WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()]
+    return jsonify(out)
+
+
+# --- Régler une course avec le solde (après la course) ---------------------------
+def ride_party(db, rid, uid):
+    """La course terminée si cette personne en est le client ou le chauffeur, sinon None."""
+    r = db.execute("SELECT * FROM ride_requests WHERE id=?", (rid,)).fetchone()
+    if not r or uid not in (r["client_id"], r["driver_id"]):
+        return None
+    return r
+
+
+@app.get("/api/requests/<int:rid>/payment")
+@auth_required("client", "driver")
+def ride_payment_state(rid):
+    db = get_db()
+    uid = g.user["id"]
+    r = ride_party(db, rid, uid)
+    if not r:
+        return err("Course introuvable.", 404)
+    peer = r["driver_id"] if uid == r["client_id"] else r["client_id"]
+    summary = pay_summary(db, rid, uid)
+    limit = ts(now() - timedelta(days=PAY_WINDOW_DAYS))
+    can = bool(r["status"] == "completed" and r["driver_id"] and (r["closed_at"] or "") >= limit
+               and not (summary and summary["status"] == "accepted"))
+    return jsonify({"payment": summary, "can_propose": can, "other_name": other_name(db, peer) if peer else "—",
+                    "balance": wallet_balance(db, uid), "role": g.user["role"], "min": WALLET_MIN, "max": WALLET_MAX,
+                    "ride_status": r["status"]})
+
+
+@app.post("/api/requests/<int:rid>/payment")
+@auth_required("client", "driver")
+def ride_payment_propose(rid):
+    db = get_db()
+    uid = g.user["id"]
+    r = ride_party(db, rid, uid)
+    if not r:
+        return err("Course introuvable.", 404)
+    if r["status"] != "completed" or not r["driver_id"]:
+        return err("On règle une course après qu'elle est terminée.", 409)
+    if (r["closed_at"] or "") < ts(now() - timedelta(days=PAY_WINDOW_DAYS)):
+        return err(f"Cette course date de plus de {PAY_WINDOW_DAYS} jours : elle ne peut plus être réglée dans l'application.", 409)
+    amount = parse_amount(body().get("amount"))
+    if amount is None:
+        return err(f"Montant invalide : entre {fcfa(WALLET_MIN)} et {fcfa(WALLET_MAX)}, sans décimales.")
+    if db.execute("SELECT 1 FROM ride_payments WHERE request_id=? AND status='accepted'", (rid,)).fetchone():
+        return err("Cette course est déjà réglée.", 409)
+    if db.execute("SELECT COUNT(*) FROM ride_payments WHERE request_id=?", (rid,)).fetchone()[0] >= MAX_PROPOSALS:
+        return err("Trop de propositions pour cette course. Mettez-vous d'accord, puis contactez le support si besoin.", 429)
+    payer, payee = r["client_id"], r["driver_id"]
+    if uid == payer and wallet_balance(db, uid) < amount:
+        return err(f"Solde insuffisant : vous avez {fcfa(wallet_balance(db, uid))}. Demandez d'abord une recharge.", 402)
+    db.execute("UPDATE ride_payments SET status='cancelled', decided_at=? WHERE request_id=? AND status='pending'", (ts(), rid))
+    pid = db.insert("INSERT INTO ride_payments(request_id,proposer_id,payer_id,payee_id,amount,status,created_at) VALUES(?,?,?,?,?,'pending',?)",
+                    (rid, uid, payer, payee, amount, ts()))
+    db.commit()
+    peer = payee if uid == payer else payer
+    notify_users(db, [peer], "💰 Paiement à confirmer", f"{g.user['name']} propose {fcfa(amount)} pour votre course. Ouvrez l'application pour valider.", tag=f"pay-{pid}")
+    return jsonify({"ok": True, "payment": {"id": pid, "amount": amount, "status": "pending", "mine": True}})
+
+
+def payment_for_answer(db, pid, uid, as_proposer):
+    p = db.execute("SELECT * FROM ride_payments WHERE id=?", (pid,)).fetchone()
+    if not p or uid not in (p["payer_id"], p["payee_id"]):
+        return None, err("Proposition introuvable.", 404)
+    if (p["proposer_id"] == uid) != as_proposer:
+        return None, err("Action impossible : seule l'autre personne peut répondre à une proposition." if not as_proposer
+                         else "Seule la personne qui a proposé peut l'annuler.", 403)
+    if p["status"] != "pending":
+        return None, err("Cette proposition n'est plus valable.", 409)
+    return p, None
+
+
+@app.post("/api/payments/<int:pid>/accept")
+@auth_required("client", "driver")
+def ride_payment_accept(pid):
+    """L'autre personne confirme le montant : le client est débité et le chauffeur crédité, dans une seule transaction."""
+    db = get_db()
+    uid = g.user["id"]
+    p, e = payment_for_answer(db, pid, uid, as_proposer=False)
+    if e:
+        return e
+    try:
+        claimed = db.execute("UPDATE ride_payments SET status='accepted', decided_at=? WHERE id=? AND status='pending'", (ts(), pid))
+        if claimed.rowcount != 1:
+            db.rollback()
+            return err("Cette proposition n'est plus valable.", 409)
+        wallet_apply(db, p["payer_id"], -p["amount"], "ride_pay", pid, f"Course n°{p['request_id']}")
+        wallet_apply(db, p["payee_id"], p["amount"], "ride_receive", pid, f"Course n°{p['request_id']}")
+        db.commit()
+    except WalletError:
+        db.rollback()
+        if uid == p["payer_id"]:
+            return err(f"Solde insuffisant : vous avez {fcfa(wallet_balance(db, uid))}. Demandez d'abord une recharge.", 402)
+        return err("Le client n'a pas assez de solde pour ce montant. Il doit d'abord recharger.", 402)
+    except Exception:
+        db.rollback()
+        app.logger.exception("Paiement de course")
+        return err("Cette course est déjà réglée.", 409)
+    notify_users(db, [p["proposer_id"]], "✅ Paiement confirmé",
+                 (f"Vous avez reçu {fcfa(p['amount'])}." if p["proposer_id"] == p["payee_id"] else f"{fcfa(p['amount'])} ont été débités de votre solde."),
+                 tag=f"payok-{pid}")
+    return jsonify({"ok": True, "balance": wallet_balance(db, uid)})
+
+
+@app.post("/api/payments/<int:pid>/decline")
+@auth_required("client", "driver")
+def ride_payment_decline(pid):
+    db = get_db()
+    p, e = payment_for_answer(db, pid, g.user["id"], as_proposer=False)
+    if e:
+        return e
+    db.execute("UPDATE ride_payments SET status='declined', decided_at=? WHERE id=? AND status='pending'", (ts(), pid))
+    db.commit()
+    notify_users(db, [p["proposer_id"]], "Montant refusé", f"{g.user['name']} n'a pas accepté {fcfa(p['amount'])}. Mettez-vous d'accord, puis proposez un autre montant.", tag=f"paynok-{pid}")
+    return jsonify({"ok": True})
+
+
+@app.post("/api/payments/<int:pid>/cancel")
+@auth_required("client", "driver")
+def ride_payment_cancel(pid):
+    db = get_db()
+    p, e = payment_for_answer(db, pid, g.user["id"], as_proposer=True)
+    if e:
+        return e
+    db.execute("UPDATE ride_payments SET status='cancelled', decided_at=? WHERE id=? AND status='pending'", (ts(), pid))
+    db.commit()
+    return jsonify({"ok": True})
+
+
+# --- Recharge (demande du client, validation de l'administrateur) ----------------
+@app.post("/api/wallet/topup")
+@auth_required("client")
+def wallet_topup_request():
+    db = get_db()
+    uid = g.user["id"]
+    amount = parse_amount(body().get("amount"))
+    if amount is None:
+        return err(f"Montant invalide : entre {fcfa(WALLET_MIN)} et {fcfa(WALLET_MAX)}, sans décimales.")
+    if db.execute("SELECT COUNT(*) FROM topup_requests WHERE user_id=? AND status='pending'", (uid,)).fetchone()[0] >= MAX_PENDING:
+        return err("Vous avez déjà plusieurs demandes en attente. Attendez qu'elles soient traitées.", 429)
+    tid = db.insert("INSERT INTO topup_requests(user_id,amount,reference,status,created_at) VALUES(?,?,?,'pending',?)",
+                    (uid, amount, clean(body().get("reference"), 80), ts()))
+    db.commit()
+    notify_staff(db, "💰 Demande de recharge", f"{g.user['name']} demande {fcfa(amount)}.", tag=f"topup-{tid}", validators=False)
+    return jsonify({"ok": True, "id": tid})
+
+
+@app.post("/api/wallet/topup/<int:tid>/cancel")
+@auth_required("client")
+def wallet_topup_cancel(tid):
+    db = get_db()
+    cur = db.execute("UPDATE topup_requests SET status='cancelled', decided_at=? WHERE id=? AND user_id=? AND status='pending'", (ts(), tid, g.user["id"]))
+    db.commit()
+    if cur.rowcount != 1:
+        return err("Cette demande n'est plus en attente.", 409)
+    return jsonify({"ok": True})
+
+
+# --- Retrait (demande du chauffeur, validation de l'administrateur) --------------
+@app.post("/api/wallet/withdraw")
+@auth_required("driver")
+def wallet_withdraw_request():
+    """Le montant est retiré du solde TOUT DE SUITE (il est mis de côté) : il ne peut pas être dépensé en attendant."""
+    db = get_db()
+    uid = g.user["id"]
+    amount = parse_amount(body().get("amount"), lo=WITHDRAW_MIN)
+    if amount is None:
+        return err(f"Montant invalide : entre {fcfa(WITHDRAW_MIN)} et {fcfa(WALLET_MAX)}, sans décimales.")
+    details = clean(body().get("details"), 120)
+    if len(details or "") < 5:
+        return err("Indiquez où envoyer l'argent : l'opérateur et le numéro (ex. Wave 07 00 00 00 00).")
+    if db.execute("SELECT COUNT(*) FROM withdrawal_requests WHERE user_id=? AND status='pending'", (uid,)).fetchone()[0] >= MAX_PENDING:
+        return err("Vous avez déjà plusieurs retraits en attente. Attendez qu'ils soient traités.", 429)
+    try:
+        wid = db.insert("INSERT INTO withdrawal_requests(user_id,amount,details,status,created_at) VALUES(?,?,?,'pending',?)",
+                        (uid, amount, details, ts()))
+        wallet_apply(db, uid, -amount, "withdraw_hold", wid, details)
+        db.commit()
+    except WalletError:
+        db.rollback()
+        return err(f"Solde insuffisant : vous avez {fcfa(wallet_balance(db, uid))}.", 402)
+    notify_staff(db, "💸 Demande de retrait", f"{g.user['name']} demande {fcfa(amount)}.", tag=f"wd-{wid}", validators=False)
+    return jsonify({"ok": True, "id": wid, "balance": wallet_balance(db, uid)})
+
+
+@app.post("/api/wallet/withdraw/<int:wid>/cancel")
+@auth_required("driver")
+def wallet_withdraw_cancel(wid):
+    db = get_db()
+    try:
+        cur = db.execute("UPDATE withdrawal_requests SET status='cancelled', decided_at=? WHERE id=? AND user_id=? AND status='pending'", (ts(), wid, g.user["id"]))
+        if cur.rowcount != 1:
+            db.rollback()
+            return err("Cette demande n'est plus en attente.", 409)
+        row = db.execute("SELECT amount FROM withdrawal_requests WHERE id=?", (wid,)).fetchone()
+        wallet_apply(db, g.user["id"], row["amount"], "withdraw_refund", wid, "Retrait annulé")
+        db.commit()
+    except WalletError:
+        db.rollback()
+        return err("Opération impossible.", 409)
+    return jsonify({"ok": True, "balance": wallet_balance(db, g.user["id"])})
+
+
+# --- Administrateur : valider, refuser, créditer ----------------------------------
+@app.get("/api/admin/wallet")
+@auth_required("admin")
+def admin_wallet():
+    db = get_db()
+    topups = [dict(r) for r in db.execute(
+        """SELECT t.id, t.amount, t.reference, t.created_at, u.id AS user_id, u.name, u.phone FROM topup_requests t
+           JOIN users u ON u.id=t.user_id WHERE t.status='pending' ORDER BY t.id LIMIT 100""").fetchall()]
+    withdrawals = [dict(r) for r in db.execute(
+        """SELECT w.id, w.amount, w.details, w.created_at, u.id AS user_id, u.name, u.phone FROM withdrawal_requests w
+           JOIN users u ON u.id=w.user_id WHERE w.status='pending' ORDER BY w.id LIMIT 100""").fetchall()]
+    recent = [dict(r) for r in db.execute(
+        """SELECT x.id, x.kind, x.amount, x.note, x.created_at, u.name, u.role FROM wallet_tx x
+           JOIN users u ON u.id=x.user_id ORDER BY x.id DESC LIMIT 30""").fetchall()]
+    for r in recent:
+        r["label"] = WALLET_LABELS.get(r["kind"], r["kind"])
+    total = db.execute("SELECT COALESCE(SUM(balance),0) FROM users WHERE role IN ('client','driver')").fetchone()[0]
+    held = db.execute("SELECT COALESCE(SUM(amount),0) FROM withdrawal_requests WHERE status='pending'").fetchone()[0]
+    return jsonify({"topups": topups, "withdrawals": withdrawals, "recent": recent, "total_balances": int(total),
+                    "pending_withdrawals": int(held), "help": get_setting(db, "topup_help") or ""})
+
+
+@app.get("/api/admin/wallet/users")
+@auth_required("admin")
+def admin_wallet_users():
+    q = clean(request.args.get("q"), 40) or ""
+    if len(q) < 2:
+        return jsonify({"users": []})
+    digits = "".join(c for c in q if c.isdigit())
+    db = get_db()
+    rows = db.execute("SELECT id, name, phone, role, balance FROM users WHERE role IN ('client','driver') AND (name LIKE ? OR phone LIKE ?) ORDER BY name LIMIT 15",
+                      (f"%{q}%", f"%{digits or q}%")).fetchall()
+    return jsonify({"users": [dict(r) for r in rows]})
+
+
+@app.post("/api/admin/wallet/topups/<int:tid>")
+@auth_required("admin")
+def admin_wallet_topup_decide(tid):
+    data = body()
+    decision = data.get("decision")
+    if decision not in ("approve", "reject"):
+        return err("Décision invalide.")
+    db = get_db()
+    note = clean(data.get("note"), 200)
+    t = db.execute("SELECT * FROM topup_requests WHERE id=?", (tid,)).fetchone()
+    if not t:
+        return err("Demande introuvable.", 404)
+    try:
+        claimed = db.execute("UPDATE topup_requests SET status=?, admin_note=?, decided_by=?, decided_at=? WHERE id=? AND status='pending'",
+                             ("approved" if decision == "approve" else "rejected", note, g.user["id"], ts(), tid))
+        if claimed.rowcount != 1:
+            db.rollback()
+            return err("Cette demande a déjà été traitée.", 409)
+        if decision == "approve":
+            wallet_apply(db, t["user_id"], t["amount"], "topup", tid, t["reference"] or "Recharge", g.user["id"])
+        db.commit()
+    except WalletError as e:
+        db.rollback()
+        return err(str(e), 409)
+    if decision == "approve":
+        notify_users(db, [t["user_id"]], "✅ Solde rechargé", f"{fcfa(t['amount'])} ont été ajoutés à votre solde.", tag=f"topup-ok-{tid}")
+    else:
+        notify_users(db, [t["user_id"]], "Recharge refusée", note or f"Votre demande de {fcfa(t['amount'])} n'a pas été acceptée.", tag=f"topup-no-{tid}")
+    return jsonify({"ok": True})
+
+
+@app.post("/api/admin/wallet/withdrawals/<int:wid>")
+@auth_required("admin")
+def admin_wallet_withdraw_decide(wid):
+    data = body()
+    decision = data.get("decision")
+    if decision not in ("paid", "reject"):
+        return err("Décision invalide.")
+    db = get_db()
+    note = clean(data.get("note"), 200)
+    w = db.execute("SELECT * FROM withdrawal_requests WHERE id=?", (wid,)).fetchone()
+    if not w:
+        return err("Demande introuvable.", 404)
+    try:
+        claimed = db.execute("UPDATE withdrawal_requests SET status=?, admin_note=?, decided_by=?, decided_at=? WHERE id=? AND status='pending'",
+                             ("paid" if decision == "paid" else "rejected", note, g.user["id"], ts(), wid))
+        if claimed.rowcount != 1:
+            db.rollback()
+            return err("Cette demande a déjà été traitée.", 409)
+        if decision == "reject":     # le montant avait été mis de côté : on le rend
+            wallet_apply(db, w["user_id"], w["amount"], "withdraw_refund", wid, note or "Retrait refusé", g.user["id"])
+        db.commit()
+    except WalletError as e:
+        db.rollback()
+        return err(str(e), 409)
+    if decision == "paid":
+        notify_users(db, [w["user_id"]], "✅ Retrait envoyé", f"{fcfa(w['amount'])} vous ont été envoyés.", tag=f"wd-ok-{wid}")
+    else:
+        notify_users(db, [w["user_id"]], "Retrait refusé", (note + " " if note else "") + f"{fcfa(w['amount'])} sont de nouveau sur votre solde.", tag=f"wd-no-{wid}")
+    return jsonify({"ok": True})
+
+
+@app.post("/api/admin/wallet/adjust")
+@auth_required("admin")
+def admin_wallet_adjust():
+    """Crédit (ou correction par débit) direct d'un compte, avec un motif obligatoire."""
+    data = body()
+    amount = parse_amount(data.get("amount"), lo=1)
+    direction = data.get("direction")
+    note = clean(data.get("note"), 200)
+    if amount is None:
+        return err(f"Montant invalide : entre 1 et {fcfa(WALLET_MAX)}, sans décimales.")
+    if direction not in ("credit", "debit"):
+        return err("Choisissez crédit ou débit.")
+    if len(note or "") < 3:
+        return err("Indiquez un motif (3 caractères au moins).")
+    try:
+        uid = int(data.get("user_id"))
+    except (TypeError, ValueError):
+        return err("Compte invalide.")
+    db = get_db()
+    u = db.execute("SELECT id, role FROM users WHERE id=?", (uid,)).fetchone()
+    if not u or u["role"] not in ("client", "driver"):
+        return err("Compte introuvable.", 404)
+    try:
+        bal = wallet_apply(db, uid, amount if direction == "credit" else -amount,
+                           "admin_credit" if direction == "credit" else "admin_debit", None, note, g.user["id"])
+        db.commit()
+    except WalletError as e:
+        db.rollback()
+        return err(str(e), 409)
+    if direction == "credit":
+        notify_users(db, [uid], "💰 Solde crédité", f"{fcfa(amount)} ont été ajoutés à votre solde. {note}", tag=f"adj-{uid}-{int(time.time())}")
+    return jsonify({"ok": True, "balance": bal})
+
+
+@app.post("/api/admin/wallet/help")
+@auth_required("admin")
+def admin_wallet_help():
+    """Texte affiché aux clients quand ils demandent une recharge (où envoyer l'argent)."""
+    db = get_db()
+    set_setting(db, "topup_help", clean(body().get("text"), 600) or "")
+    db.commit()
     return jsonify({"ok": True})
 
 
@@ -2680,6 +3209,8 @@ def erase_user(db, uid):
     db.execute("DELETE FROM message_files WHERE message_id IN (SELECT id FROM messages WHERE user_id=?)", (uid,))
     for t in ("tokens", "push_subscriptions", "fcm_tokens", "login_history", "password_resets", "announcement_reads", "messages", "drivers"):
         db.execute(f"DELETE FROM {t} WHERE user_id=?", (uid,))
+    db.execute("UPDATE topup_requests SET status='cancelled', decided_at=? WHERE user_id=? AND status='pending'", (ts(), uid))
+    db.execute("UPDATE ride_payments SET status='cancelled', decided_at=? WHERE (payer_id=? OR payee_id=?) AND status='pending'", (ts(), uid, uid))
     db.execute("DELETE FROM users WHERE id=?", (uid,))
 
 
@@ -2699,6 +3230,9 @@ def delete_my_account():
     if clean(data.get("confirm"), 20).upper() != "SUPPRIMER":
         return err("Tapez SUPPRIMER pour confirmer.", 400)
     db = get_db()
+    blocked = wallet_blocker(db, g.user["id"], mine=True)
+    if blocked:
+        return err(blocked, 409)
     erase_user(db, g.user["id"])
     db.commit()
     _login_fails.pop(key, None)
@@ -2715,6 +3249,9 @@ def admin_delete_user(uid):
     u = db.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()
     if not u or u["role"] == "admin":
         return err("Utilisateur introuvable.", 404)
+    blocked = wallet_blocker(db, uid, mine=False)
+    if blocked:
+        return err(blocked, 409)
     # Copie de sécurité (corbeille, 30 jours) avant d'effacer quoi que ce soit
     urow = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     save_safety_copy(db, "user_delete", f"{urow['name']} ({'chauffeur' if u['role'] == 'driver' else 'client'}) · {urow['phone']}", {
@@ -2774,7 +3311,8 @@ def admin_report_handle(rid):
 # --- Sauvegarde ----------------------------------------------------------------
 # Les sessions (table tokens) ne sont pas sauvegardées : chacun se reconnecte après une restauration.
 BACKUP_TABLES = [("users", "id"), ("drivers", "user_id"), ("ride_requests", "id"), ("reports", "id"),
-                 ("announcements", "id"), ("announcement_reads", "user_id, announcement_id"), ("messages", "id")]
+                 ("announcements", "id"), ("announcement_reads", "user_id, announcement_id"), ("messages", "id"),
+                 ("wallet_tx", "id"), ("topup_requests", "id"), ("withdrawal_requests", "id"), ("ride_payments", "id")]
 
 
 def export_all(db):
@@ -2789,7 +3327,8 @@ class BackupError(ValueError):
 
 
 MAX_BACKUP_ROWS = 200_000
-SEQUENCE_TABLES = ("users", "ride_requests", "reports", "announcements", "messages")
+SEQUENCE_TABLES = ("users", "ride_requests", "reports", "announcements", "messages",
+                   "wallet_tx", "topup_requests", "withdrawal_requests", "ride_payments")
 
 
 def table_columns(db, table):

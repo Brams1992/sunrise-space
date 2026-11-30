@@ -687,6 +687,8 @@ const NAV_ICONS = {
   users: svgI('<circle cx="9" cy="8" r="3.4"/><path d="M2.8 20c0-3.4 2.8-5.4 6.2-5.4s6.2 2 6.2 5.4"/><circle cx="17" cy="9" r="2.6"/><path d="M17 14.6c2.6 0 4.2 1.6 4.2 4.4"/>'),
   reports: svgI('<path d="M5 21V4M5 4h12l-2 4 2 4H5"/>'),
   map: svgI('<path d="M9 4L3 6v14l6-2 6 2 6-2V4l-6 2z"/><path d="M9 4v14M15 6v14"/>'),
+  wallet: svgI('<rect x="3" y="6" width="18" height="13" rx="2.5"/><path d="M3 10h18"/><circle cx="16.5" cy="14.5" r="1.2"/>'),
+  finance: svgI('<rect x="3" y="6" width="18" height="13" rx="2.5"/><path d="M3 10h18"/><circle cx="16.5" cy="14.5" r="1.2"/>'),
 };
 const FEAT_ICONS = {
   pin: svgI('<path d="M12 21s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="9" r="2.5"/>'),
@@ -702,10 +704,10 @@ function render() {
   state.tab = null;
   if (!state.user) return renderAuth();
   if (state.user.must_change_password) return renderForcedChange();
-  if (state.user.role === 'client') return renderShell('client', [['request', '🛵', 'Ma demande'], ['inbox', '✉️', 'Messages'], ['account', '👤', 'Compte']]);
-  if (state.user.role === 'driver') return renderShell('driver', [['home', '🏍️', 'Accueil'], ['history', '🧾', 'Historique'], ['inbox', '✉️', 'Messages'], ['account', '👤', 'Compte']]);
+  if (state.user.role === 'client') return renderShell('client', [['request', '🛵', 'Ma demande'], ['wallet', '💰', 'Solde'], ['inbox', '✉️', 'Messages'], ['account', '👤', 'Compte']]);
+  if (state.user.role === 'driver') return renderShell('driver', [['home', '🏍️', 'Accueil'], ['history', '🧾', 'Historique'], ['wallet', '💰', 'Solde'], ['inbox', '✉️', 'Messages'], ['account', '👤', 'Compte']]);
   if (state.user.role === 'admin' && state.user.scope === 'validator') return renderShell('validator', [['drivers', '🏍️', 'Chauffeurs'], ['users', '👥', 'Inscrits'], ['account', '👤', 'Compte']]);
-  if (state.user.role === 'admin') return renderShell('admin', [['stats', '📊', 'Aperçu'], ['drivers', '🏍️', 'Chauffeurs'], ['users', '👥', 'Utilisateurs'], ['map', '🗺️', 'Carte'], ['reports', '⚑', 'Signalements'], ['inbox', '✉️', 'Messages']]);
+  if (state.user.role === 'admin') return renderShell('admin', [['stats', '📊', 'Aperçu'], ['drivers', '🏍️', 'Chauffeurs'], ['users', '👥', 'Utilisateurs'], ['finance', '💰', 'Finances'], ['map', '🗺️', 'Carte'], ['reports', '⚑', 'Signalements'], ['inbox', '✉️', 'Messages']]);
 }
 
 function renderShell(role, tabs) {
@@ -826,12 +828,221 @@ function openTab(role, tab) {
   window.scrollTo(0, 0);
   updateBanner();
   const views = {
-    client: { request: clientRequest, inbox: userInbox, account: accountView },
-    driver: { home: driverHome, history: driverHistory, inbox: userInbox, account: accountView },
-    admin: { stats: adminStats, drivers: adminDrivers, users: adminUsers, map: adminMap, reports: adminReports, inbox: adminInbox },
+    client: { request: clientRequest, wallet: walletView, inbox: userInbox, account: accountView },
+    driver: { home: driverHome, history: driverHistory, wallet: walletView, inbox: userInbox, account: accountView },
+    admin: { stats: adminStats, drivers: adminDrivers, users: adminUsers, finance: adminFinance, map: adminMap, reports: adminReports, inbox: adminInbox },
     validator: { drivers: adminDrivers, users: validatorUsers, account: validatorAccount },
   };
   views[role][tab]();
+}
+
+/* ---------- Portefeuille (solde Sunrise) ---------- */
+const fcfa = (n) => `${Math.round(Number(n) || 0).toLocaleString('fr-FR').replace(/[\u202f\u00a0]/g, ' ')} FCFA`;
+const fdate = (t) => (t ? `${t.slice(8, 10)}/${t.slice(5, 7)} ${t.slice(11, 16)}` : '');
+const REQ_ST = { pending: ['En attente', 'sun'], approved: ['Validée', 'ok'], rejected: ['Refusée', 'bad'], cancelled: ['Annulée', ''], paid: ['Envoyé', 'ok'] };
+
+/* Petite fenêtre avec un formulaire de montant. fields : [[nom, libellé, placeholder, attributs]] */
+function moneyForm(title, intro, fields, okLabel, onSubmit) {
+  const m = modal(`<h2>${esc(title)}</h2>${intro}
+    <form id="mf" class="form" novalidate>
+      ${fields.map(([n, l, ph, extra]) => `<label>${esc(l)}<input name="${n}" placeholder="${esc(ph || '')}" autocomplete="off" ${extra || ''}></label>`).join('')}
+      <p class="banner bad" id="mf-err" role="alert" hidden></p>
+      <div class="row"><button type="button" class="btn btn-ghost grow" id="mf-cancel">Annuler</button><button class="btn grow" type="submit" id="mf-ok">${esc(okLabel)}</button></div>
+    </form>`);
+  $('#mf-cancel', m.el).onclick = () => m.close();
+  const form = $('#mf', m.el), err = $('#mf-err', m.el), ok = $('#mf-ok', m.el);
+  form.onsubmit = async (ev) => {
+    ev.preventDefault();
+    err.hidden = true; ok.disabled = true;
+    try { await onSubmit(form); m.close(); }
+    catch (e) { err.textContent = e.message; err.hidden = false; ok.disabled = false; }
+  };
+  return m;
+}
+
+function topupModal(d, done) {
+  moneyForm('Demander une recharge',
+    `<p class="muted">${esc(d.help || "Envoyez le montant à l'administrateur (Wave, Orange Money, espèces…), puis indiquez ici le montant et la référence du paiement. Votre solde est crédité après vérification.")}</p>`,
+    [['amount', 'Montant (FCFA)', 'Ex. 5000', 'inputmode="numeric" required'], ['ref', 'Référence du paiement', 'Opérateur, numéro ou code de transaction', 'maxlength="80"']],
+    'Envoyer la demande',
+    async (f) => { await api('/api/wallet/topup', { method: 'POST', body: { amount: f.amount.value, reference: f.ref.value } }); toast('Demande envoyée. L\'administrateur va la vérifier.'); done(); });
+}
+
+function withdrawModal(d, done) {
+  moneyForm('Demander un retrait',
+    `<p class="muted">Solde disponible : <b>${fcfa(d.balance)}</b>. Le montant demandé est retiré de votre solde tout de suite ; il vous est rendu si l'administrateur refuse. Minimum : ${fcfa(d.withdraw_min)}.</p>`,
+    [['amount', 'Montant (FCFA)', 'Ex. 10000', 'inputmode="numeric" required'], ['details', 'Où envoyer l\'argent ?', 'Opérateur et numéro (ex. Wave 07 00 00 00 00)', 'maxlength="120" required']],
+    'Envoyer la demande',
+    async (f) => { await api('/api/wallet/withdraw', { method: 'POST', body: { amount: f.amount.value, details: f.details.value } }); toast('Demande de retrait envoyée.'); done(); });
+}
+
+async function walletView() {
+  const main = $('#main');
+  main.innerHTML = '<div class="stack"><div class="empty"><p>Chargement…</p></div></div>';
+  let busy = false;
+  async function load() {
+    if (busy) return;
+    busy = true;
+    try { const d = await api('/api/wallet'); if (state.tab === 'wallet') paint(d); }
+    catch (e) { if (e.status !== 401) toast(e.message, 'bad'); }
+    finally { busy = false; }
+  }
+  function paint(d) {
+    const client = d.role === 'client';
+    const payCards = (list, mine) => list.map((p) => `<div class="card flat stack">
+      <b>${mine ? `En attente de ${esc(p.other_name)}` : `${esc(p.other_name)} propose ${fcfa(p.amount)}`}</b>
+      <p class="tiny muted">${mine ? `${fcfa(p.amount)} proposés` : ''}${p.destination ? ` ${mine ? '· ' : ''}${esc(p.destination)}` : ''}</p>
+      <div class="row">${mine
+        ? `<button class="btn btn-ghost btn-sm grow" data-pcancel="${p.id}">Annuler la proposition</button>`
+        : `<button class="btn btn-ghost btn-sm grow" data-pdecline="${p.id}">Refuser</button><button class="btn btn-ok btn-sm grow" data-paccept="${p.id}" data-amount="${p.amount}" data-who="${esc(p.other_name)}">Valider</button>`}</div></div>`).join('');
+    const reqs = d.requests.length ? `<h2>${client ? 'Mes demandes de recharge' : 'Mes demandes de retrait'}</h2><div class="list">` + d.requests.map((q) => {
+      const st = REQ_ST[q.status] || [q.status, ''];
+      return `<div class="card flat"><div class="row"><b class="grow">${fcfa(q.amount)}</b><span class="chip ${st[1]}">${st[0]}</span></div>
+        <p class="tiny muted">${esc((client ? q.reference : q.details) || '')}${(client ? q.reference : q.details) ? ' · ' : ''}${fdate(q.created_at)}</p>
+        ${q.admin_note ? `<p class="tiny">${esc(q.admin_note)}</p>` : ''}
+        ${q.status === 'pending' ? `<button class="btn btn-ghost btn-sm" data-rcancel="${q.id}">Annuler la demande</button>` : ''}</div>`;
+    }).join('') + '</div>' : '';
+    const txs = d.transactions.length ? '<h2>Historique</h2><div class="list">' + d.transactions.map((t) => `<div class="card flat">
+      <div class="row"><b class="grow">${esc(t.label)}</b><b style="color:var(--${t.amount > 0 ? 'ok' : 'danger'})">${t.amount > 0 ? '+' : '−'}${fcfa(Math.abs(t.amount))}</b></div>
+      <p class="tiny muted">${esc(t.note || '')}${t.note ? ' · ' : ''}${fdate(t.created_at)} · solde ${fcfa(t.balance_after)}</p></div>`).join('') + '</div>' : '<div class="empty"><p>Aucune opération pour le moment.</p></div>';
+    main.innerHTML = `<div class="stack">
+      <section class="card stack" style="text-align:center"><p class="tiny muted">Mon solde</p><b style="font-size:2rem">${fcfa(d.balance)}</b>
+        ${client ? '<button class="btn btn-block" id="w-topup">➕ Demander une recharge</button><p class="tiny muted">Seul l\'administrateur peut créditer votre solde, après réception de votre paiement.</p>'
+                 : '<button class="btn btn-block" id="w-withdraw">💸 Demander un retrait</button>'}</section>
+      ${d.to_confirm.length ? `<h2>À valider (${d.to_confirm.length})</h2>${payCards(d.to_confirm, false)}` : ''}
+      ${d.waiting.length ? `<h2>Propositions envoyées</h2>${payCards(d.waiting, true)}` : ''}
+      ${reqs}${txs}</div>`;
+    main.onclick = async (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      const post = async (url, msg) => {
+        b.disabled = true;
+        try { await api(url, { method: 'POST' }); if (msg) toast(msg); } catch (err) { toast(err.message, 'bad'); }
+        load();
+      };
+      if (b.id === 'w-topup') return topupModal(d, load);
+      if (b.id === 'w-withdraw') return withdrawModal(d, load);
+      if (b.dataset.paccept) {
+        const ask = client ? `Payer ${fcfa(b.dataset.amount)} à ${b.dataset.who} avec votre solde ?` : `Confirmer que ${b.dataset.who} vous paie ${fcfa(b.dataset.amount)} ?`;
+        if (!confirm(ask)) return;
+        return post(`/api/payments/${b.dataset.paccept}/accept`, '✅ Paiement confirmé');
+      }
+      if (b.dataset.pdecline) return post(`/api/payments/${b.dataset.pdecline}/decline`, 'Montant refusé');
+      if (b.dataset.pcancel) return post(`/api/payments/${b.dataset.pcancel}/cancel`, 'Proposition annulée');
+      if (b.dataset.rcancel) return post(client ? `/api/wallet/topup/${b.dataset.rcancel}/cancel` : `/api/wallet/withdraw/${b.dataset.rcancel}/cancel`, 'Demande annulée');
+    };
+  }
+  await load();
+  every(20000, load);
+}
+
+/* Régler une course terminée : l'un propose un montant, l'autre le valide (l'argent bouge à la validation). */
+async function payModal(rid, after) {
+  let d;
+  try { d = await api(`/api/requests/${rid}/payment`); } catch (e) { toast(e.message, 'bad'); return; }
+  const p = d.payment, client = d.role === 'client', who = esc(d.other_name);
+  const fin = () => { if (after) after(); };
+  const act = async (m, url, msg) => { try { await api(url, { method: 'POST' }); m.close(); toast(msg); fin(); } catch (e) { toast(e.message, 'bad'); } };
+  if (p && p.status === 'accepted') {
+    const m = modal(`<h2>Course réglée</h2><p class="banner ok">✅ ${fcfa(p.amount)} ${client ? `payés à ${who}` : `reçus de ${who}`} avec le solde Sunrise.</p><button class="btn btn-block" id="pm-close">Fermer</button>`);
+    $('#pm-close', m.el).onclick = () => m.close();
+    return;
+  }
+  if (p && p.status === 'pending' && p.mine) {
+    const m = modal(`<h2>Proposition envoyée</h2><p class="banner warn">⏳ Vous avez proposé <b>${fcfa(p.amount)}</b>. En attente de ${who}.</p>
+      <div class="row"><button class="btn btn-ghost grow" id="pm-cancel">Annuler la proposition</button><button class="btn grow" id="pm-close">Fermer</button></div>`);
+    $('#pm-close', m.el).onclick = () => m.close();
+    $('#pm-cancel', m.el).onclick = () => act(m, `/api/payments/${p.id}/cancel`, 'Proposition annulée');
+    return;
+  }
+  if (p && p.status === 'pending') {
+    const low = client && d.balance < p.amount;
+    const m = modal(`<h2>Paiement à valider</h2><p class="banner warn">💰 ${who} propose <b>${fcfa(p.amount)}</b> pour cette course.</p>
+      ${client ? `<p class="muted">Votre solde : <b>${fcfa(d.balance)}</b>.${low ? ' Il est insuffisant : demandez d\'abord une recharge dans l\'onglet Solde.' : ''}</p>` : ''}
+      <div class="row"><button class="btn btn-ghost grow" id="pm-no">Refuser</button><button class="btn btn-ok grow" id="pm-yes" ${low ? 'disabled' : ''}>${client ? 'Payer' : 'Confirmer'} ${fcfa(p.amount)}</button></div>`);
+    $('#pm-no', m.el).onclick = () => act(m, `/api/payments/${p.id}/decline`, 'Montant refusé');
+    $('#pm-yes', m.el).onclick = () => act(m, `/api/payments/${p.id}/accept`, '✅ Paiement confirmé');
+    return;
+  }
+  if (!d.can_propose) {
+    const m = modal(`<h2>Paiement</h2><p class="muted">Cette course ne peut pas (ou plus) être réglée dans l'application. On règle une course après qu'elle est terminée, dans les 7 jours.</p><button class="btn btn-block" id="pm-close">Fermer</button>`);
+    $('#pm-close', m.el).onclick = () => m.close();
+    return;
+  }
+  moneyForm(client ? 'Régler avec mon solde' : 'Demander le paiement',
+    `<p class="muted">${client ? `Indiquez le montant convenu avec ${who}. Il devra le valider, puis ce montant sera retiré de votre solde (<b>${fcfa(d.balance)}</b>).`
+                              : `Indiquez le montant convenu avec ${who}. Il devra le valider : vous recevez alors le montant en entier sur votre solde.`}</p>`,
+    [['amount', 'Montant convenu (FCFA)', 'Ex. 1500', 'inputmode="numeric" required']],
+    client ? 'Proposer le paiement' : 'Demander le paiement',
+    async (f) => { await api(`/api/requests/${rid}/payment`, { method: 'POST', body: { amount: f.amount.value } }); toast('Proposition envoyée. En attente de l\'autre personne.'); fin(); });
+}
+
+/* Administrateur : onglet Finances */
+async function adminFinance() {
+  const main = $('#main');
+  main.innerHTML = '<div class="stack"><div class="empty"><p>Chargement…</p></div></div>';
+  let d, picked = null, found = [];
+  async function load() {
+    try { d = await api('/api/admin/wallet'); paint(); }
+    catch (e) { if (e.status !== 401) toast(e.message, 'bad'); }
+  }
+  const who = (u) => `${esc(u.name)} <span class="tiny muted">${fmtPhone(u.phone)}</span>`;
+  function paint() {
+    const topups = d.topups.map((t) => `<div class="card flat stack"><div class="row"><b class="grow">${who(t)}</b><b>${fcfa(t.amount)}</b></div>
+      <p class="tiny muted">Référence : ${esc(t.reference || '—')} · ${fdate(t.created_at)}</p>
+      <div class="row"><button class="btn btn-ghost btn-sm grow" data-tno="${t.id}">Refuser</button><button class="btn btn-ok btn-sm grow" data-tok="${t.id}" data-amount="${t.amount}" data-name="${esc(t.name)}">Valider</button></div></div>`).join('');
+    const wds = d.withdrawals.map((w) => `<div class="card flat stack"><div class="row"><b class="grow">${who(w)}</b><b>${fcfa(w.amount)}</b></div>
+      <p class="tiny muted">À envoyer à : <b>${esc(w.details || '—')}</b> · ${fdate(w.created_at)}</p>
+      <div class="row"><button class="btn btn-ghost btn-sm grow" data-wno="${w.id}">Refuser</button><button class="btn btn-ok btn-sm grow" data-wok="${w.id}" data-amount="${w.amount}" data-details="${esc(w.details || '')}">J'ai envoyé</button></div></div>`).join('');
+    const recent = d.recent.map((r) => `<div class="card flat"><div class="row"><b class="grow">${esc(r.name)} <span class="tiny muted">${r.role === 'driver' ? 'chauffeur' : 'client'}</span></b><b style="color:var(--${r.amount > 0 ? 'ok' : 'danger'})">${r.amount > 0 ? '+' : '−'}${fcfa(Math.abs(r.amount))}</b></div>
+      <p class="tiny muted">${esc(r.label)}${r.note ? ' · ' + esc(r.note) : ''} · ${fdate(r.created_at)}</p></div>`).join('');
+    const box = (n, l) => `<div class="card flat" style="text-align:center"><b style="font-size:1.15rem">${n}</b><p class="tiny muted">${l}</p></div>`;
+    main.innerHTML = `<div class="stack">
+      <div class="section-head"><h2>Finances</h2><button class="btn btn-ghost btn-sm" id="f-refresh">Actualiser</button></div>
+      <div class="row">${box(fcfa(d.total_balances), 'Soldes détenus')}${box(fcfa(d.pending_withdrawals), 'Retraits en attente')}</div>
+      <h2>Recharges à valider (${d.topups.length})</h2>${topups || '<p class="muted">Aucune demande en attente.</p>'}
+      <h2>Retraits à payer (${d.withdrawals.length})</h2>${wds || '<p class="muted">Aucune demande en attente.</p>'}
+      <h2>Créditer ou corriger un compte</h2>
+      <form id="f-search" class="form" novalidate><label>Nom ou téléphone<input name="q" placeholder="Au moins 2 caractères" autocomplete="off"></label><button class="btn btn-ghost" type="submit">Chercher</button></form>
+      <div class="list" id="f-found">${found.map((u) => `<button class="card flat" data-pick="${u.id}" style="text-align:left">${who(u)} · ${u.role === 'driver' ? 'chauffeur' : 'client'} · solde <b>${fcfa(u.balance)}</b></button>`).join('')}</div>
+      ${picked ? `<form id="f-adjust" class="form card flat" novalidate><b>${who(picked)}</b><p class="tiny muted">Solde actuel : ${fcfa(picked.balance)}</p>
+        <label>Opération<select name="dir"><option value="credit">Crédit (ajouter)</option><option value="debit">Débit (corriger)</option></select></label>
+        <label>Montant (FCFA)<input name="amount" inputmode="numeric" placeholder="Ex. 5000" required></label>
+        <label>Motif (obligatoire)<input name="note" maxlength="200" placeholder="Ex. Espèces reçues en agence" required></label>
+        <p class="banner bad" id="f-err" role="alert" hidden></p><button class="btn" type="submit">Enregistrer</button></form>` : ''}
+      <h2>Message affiché aux clients</h2>
+      <p class="tiny muted">Indiquez où envoyer l'argent pour une recharge (numéro Wave, Orange Money…).</p>
+      <textarea id="f-help" maxlength="600" placeholder="Ex. Envoyez votre montant par Wave au 07 00 00 00 00, puis faites votre demande.">${esc(d.help || '')}</textarea>
+      <button class="btn btn-ghost" id="f-savehelp">Enregistrer le message</button>
+      <h2>Dernières opérations</h2><div class="list">${recent || '<p class="muted">Aucune opération.</p>'}</div></div>`;
+    $('#f-search').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try { found = (await api('/api/admin/wallet/users?q=' + encodeURIComponent(ev.target.q.value))).users; picked = null; paint(); if (!found.length) toast('Aucun compte trouvé.'); }
+      catch (e) { toast(e.message, 'bad'); }
+    };
+    const af = $('#f-adjust');
+    if (af) af.onsubmit = async (ev) => {
+      ev.preventDefault();
+      const err = $('#f-err'); err.hidden = true;
+      const credit = af.dir.value === 'credit';
+      if (!confirm(`${credit ? 'Créditer' : 'Débiter'} ${fcfa(String(af.amount.value).replace(/\D/g, ''))} ${credit ? 'à' : 'de'} ${picked.name} ?`)) return;
+      try { await api('/api/admin/wallet/adjust', { method: 'POST', body: { user_id: picked.id, direction: af.dir.value, amount: af.amount.value, note: af.note.value } }); toast('Opération enregistrée ✅'); picked = null; found = []; load(); }
+      catch (e) { err.textContent = e.message; err.hidden = false; }
+    };
+  }
+  main.onclick = async (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    const send = async (url, body, msg) => { b.disabled = true; try { await api(url, { method: 'POST', body }); toast(msg); } catch (err) { toast(err.message, 'bad'); } load(); };
+    if (b.id === 'f-refresh') return load();
+    if (b.id === 'f-savehelp') return send('/api/admin/wallet/help', { text: $('#f-help').value }, 'Message enregistré');
+    if (b.dataset.pick) { picked = found.find((u) => String(u.id) === b.dataset.pick) || null; return paint(); }
+    if (b.dataset.tok) { if (!confirm(`Créditer ${fcfa(b.dataset.amount)} à ${b.dataset.name} ?`)) return; return send(`/api/admin/wallet/topups/${b.dataset.tok}`, { decision: 'approve' }, 'Solde crédité ✅'); }
+    if (b.dataset.tno) { const note = await askNote('Refuser la recharge', 'Motif (facultatif)', 'Refuser'); if (note === null) return; return send(`/api/admin/wallet/topups/${b.dataset.tno}`, { decision: 'reject', note }, 'Recharge refusée'); }
+    if (b.dataset.wok) { if (!confirm(`Confirmez-vous avoir envoyé ${fcfa(b.dataset.amount)} à : ${b.dataset.details} ?`)) return; return send(`/api/admin/wallet/withdrawals/${b.dataset.wok}`, { decision: 'paid' }, 'Retrait marqué comme envoyé ✅'); }
+    if (b.dataset.wno) { const note = await askNote('Refuser le retrait', 'Motif (le montant est rendu au chauffeur)', 'Refuser'); if (note === null) return; return send(`/api/admin/wallet/withdrawals/${b.dataset.wno}`, { decision: 'reject', note }, 'Retrait refusé : montant rendu'); }
+  };
+  await load();
 }
 
 /* ---------- Authentification ---------- */
@@ -1256,9 +1467,17 @@ async function clientRequest() {
       <p class="tiny muted">🔒 Les numéros de téléphone restent privés : l'appel passe par Sunrise.</p></div>`;
   }
 
+  function payBlockHTML(r) {
+    const p = r.payment;
+    if (p && p.status === 'accepted') return `<div class="banner ok">✅ Course réglée : ${fcfa(p.amount)}</div>`;
+    if (p && p.status === 'pending' && !p.mine) return `<div class="banner warn">💰 ${esc(r.driver.name)} propose ${fcfa(p.amount)} pour cette course.</div><button class="btn btn-ok btn-block" data-pay="${r.id}">Voir et valider</button>`;
+    if (p && p.status === 'pending') return `<div class="banner warn">⏳ Proposition de ${fcfa(p.amount)} envoyée. En attente du chauffeur.</div><button class="btn btn-ghost btn-sm" data-pay="${r.id}">Voir la proposition</button>`;
+    return `<button class="btn btn-block" data-pay="${r.id}">💰 Régler avec mon solde</button>`;
+  }
+
   function paint(r) {
     const box = $('#reqbox');
-    const key = r ? `${r.id}:${r.status}:${r.queued_behind || 0}` : 'none';
+    const key = r ? `${r.id}:${r.status}:${r.queued_behind || 0}:${r.payment ? r.payment.status + r.payment.amount + (r.payment.mine ? 'm' : 'o') : ''}` : 'none';
     if (key === lastKey) {
       const a = $('#age'); if (a && r) a.textContent = ago(r.age_min);
       if (r && r.status === 'accepted' && r.driver) updateClientMap(r, false);  // la moto avance : on met la carte à jour
@@ -1292,6 +1511,7 @@ async function clientRequest() {
     } else {
       const label = { completed: ['🎉', 'Course terminée', 'Merci d\'avoir utilisé Sunrise Space.'], cancelled: ['✖️', 'Demande annulée', ''], expired: ['⌛', 'Demande expirée', "Aucun chauffeur n'a pu la prendre. Réessayez."] }[r.status] || ['', '', ''];
       box.innerHTML = `<section class="card stack"><div class="empty"><div class="big">${label[0]}</div><h3>${label[1]}</h3><p>${esc(label[2])}</p></div>
+        ${r.status === 'completed' && r.driver ? payBlockHTML(r) : ''}
         ${r.status === 'completed' && r.driver ? ratingHTML(r) : ''}
         ${r.status === 'completed' && r.driver ? `<button class="btn btn-ghost btn-sm" data-report="${r.driver.id}" data-name="${esc(r.driver.name)}">${ic('flag')} Signaler ce chauffeur</button>` : ''}
         <button class="btn btn-block" id="btn-new">Nouvelle demande</button></section>`;
@@ -1342,7 +1562,8 @@ async function clientRequest() {
       const { requests } = await api('/api/requests/history');
       $('#hist').innerHTML = requests.length ? `<h2>Mes dernières demandes</h2>` + requests.slice(0, 6).map((r) => `
         <div class="card flat"><div class="row"><b class="grow">${esc(r.destination_text || 'Course')}</b><span class="chip ${STATUS[r.status][1]}">${STATUS[r.status][0]}</span></div>
-        ${r.driver ? `<p class="tiny muted">Chauffeur : ${esc(r.driver.name)} · ${esc(r.driver.plate)}</p>` : ''}</div>`).join('') : '';
+        ${r.driver ? `<p class="tiny muted">Chauffeur : ${esc(r.driver.name)} · ${esc(r.driver.plate)}</p>` : ''}
+        ${r.status === 'completed' && r.driver ? (r.payment && r.payment.status === 'accepted' ? `<span class="chip ok">✅ Réglée ${fcfa(r.payment.amount)}</span>` : `<button class="btn btn-ghost btn-sm" data-pay="${r.id}">💰 ${r.payment ? 'Paiement en attente' : 'Régler avec mon solde'}</button>`) : ''}</div>`).join('') : '';
     } catch { /* l'historique est secondaire */ }
   }
 
@@ -1353,7 +1574,13 @@ async function clientRequest() {
       catch (err) { toast(err.message, 'bad'); }
       return;
     }
+    const pb = e.target.closest('[data-pay]');
+    if (pb) { payModal(Number(pb.dataset.pay), () => { lastKey = null; load(); loadHist(); }); return; }
     const b = e.target.closest('[data-report]'); if (b) openReport(Number(b.dataset.report), b.dataset.name, null);
+  });
+  $('#hist').addEventListener('click', (e) => {
+    const pb = e.target.closest('[data-pay]');
+    if (pb) payModal(Number(pb.dataset.pay), () => { lastKey = null; load(); loadHist(); });
   });
   await load(); loadHist();
   every(5000, load);
@@ -1669,7 +1896,12 @@ async function driverHistory() {
     ${rides.length ? '<div class="list">' + rides.map((r) => `<article class="card item">
       <h3>${esc(r.client_name)} <span class="chip ${ST[r.status][1]}">${ST[r.status][0]}</span>${r.rating ? `<span class="chip sun">${'★'.repeat(r.rating)}</span>` : ''}</h3>
       <dl class="kv"><dt>Départ</dt><dd>${esc(r.pickup_text || 'Position du client')}</dd><dt>Destination</dt><dd>${esc(r.destination_text || '—')}</dd>${r.trip_km != null ? `<dt>Trajet</dt><dd>≈ ${kmFr(r.trip_km)} km</dd>` : ''}</dl>
-      <p class="tiny muted">${esc(when(r))}</p></article>`).join('') + '</div>' : empty('🧾', 'Aucune course pour le moment', 'Vos courses acceptées apparaîtront ici.')}</div>`;
+      <p class="tiny muted">${esc(when(r))}</p>
+      ${r.status === 'completed' ? (r.payment && r.payment.status === 'accepted' ? `<span class="chip ok">✅ Réglée ${fcfa(r.payment.amount)}</span>` : `<button class="btn btn-ghost btn-sm" data-pay="${r.id}">💰 ${r.payment ? (r.payment.mine ? 'Proposition envoyée' : 'Paiement à valider') : 'Demander le paiement'}</button>`) : ''}</article>`).join('') + '</div>' : empty('🧾', 'Aucune course pour le moment', 'Vos courses acceptées apparaîtront ici.')}</div>`;
+  $('#main').onclick = (e) => {
+    const pb = e.target.closest('[data-pay]');
+    if (pb) payModal(Number(pb.dataset.pay), driverHistory);
+  };
 }
 
 async function driverHome() {
