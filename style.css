@@ -464,3 +464,17 @@ button, a.btn, .chip, .bottomnav button { -webkit-tap-highlight-color: transpare
 .auth-bottom button, .auth-bottom a { display: grid; place-items: center; min-height: 54px; border: 0; background: none; color: #172033; font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; }
 .auth-bottom a { border-left: 1px solid rgba(23, 32, 51, .18); }
 @media (prefers-reduced-motion: reduce) { .switch i, .switch i::after { transition: none; } }
+
+/* GPS chauffeur : plein écran */
+.mapwrap { position: relative; }
+.mapwrap .fs-top, .mapwrap .fs-bottom { display: none; }
+.mapwrap:not(.full) .fs-top { display: flex; position: absolute; top: 8px; right: 8px; z-index: 5; }
+.mapwrap:not(.full) .fs-eta { display: none; }
+.fs-btn { border: 0; border-radius: 999px; padding: 8px 14px; font: inherit; font-weight: 600; font-size: 14px; background: #fff; color: #0B1D3A; box-shadow: 0 2px 8px rgba(0,0,0,.3); cursor: pointer; }
+.mapwrap.full { position: fixed; inset: 0; z-index: 1000; background: #E8EEF5; }
+.mapwrap.full .map { position: absolute; inset: 0; height: 100%; border: 0; border-radius: 0; }
+.mapwrap.full .fs-top { display: flex; align-items: center; gap: 8px; position: absolute; top: 0; left: 0; right: 0; z-index: 1001; padding: calc(env(safe-area-inset-top, 0px) + 8px) 10px 8px; background: linear-gradient(#0B1D3Acc, #0B1D3A00); }
+.mapwrap.full .fs-eta { flex: 1; margin: 0; padding: 8px 12px; border-radius: 12px; background: #0B1D3Aee; color: #fff; font-size: 14px; }
+.mapwrap.full .fs-bottom { display: grid; gap: 8px; position: absolute; left: 0; right: 0; bottom: 0; z-index: 1001; padding: 10px 10px calc(env(safe-area-inset-bottom, 0px) + 10px); background: linear-gradient(#0B1D3A00, #0B1D3Acc); }
+.mapwrap.full .fs-bottom .seg { background: #fff; }
+body.fs-lock { overflow: hidden; }

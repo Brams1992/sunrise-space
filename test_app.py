@@ -140,7 +140,8 @@ class TestSunrise(Base):
         self.assertEqual(self.call("post", "/api/reports", d1, json={"target_user_id": dash["job"]["client_id"], "reason": "comportement"}).status_code, 201)
 
         # Fin de course
-        self.assertEqual(self.call("post", f"/api/requests/{rid}/complete", client).status_code, 200)
+        self.assertEqual(self.call("post", f"/api/requests/{rid}/complete", client).status_code, 403)   # le client ne peut pas terminer
+        self.assertEqual(self.call("post", f"/api/requests/{rid}/complete", d1).status_code, 200)
         self.assertEqual(self.call("post", f"/api/requests/{rid}/location", client, json={"lat": 5.3, "lng": -4.0}).status_code, 409)
         self.assertEqual(self.call("get", "/api/driver/dashboard", d1).get_json()["driver"]["availability"], "available")
 
@@ -795,11 +796,11 @@ class TestSunrise(Base):
         self.assertEqual(self.call("get", "/api/requests/current", c2).get_json()["request"]["queued_behind"], 1)
         self.assertEqual(self.call("get", "/api/requests/current", c1).get_json()["request"]["queued_behind"], 0)
         # terminer la 1re course : la 2e devient la course en cours, le chauffeur reste occupé
-        self.assertEqual(self.call("post", f"/api/requests/{r1}/complete", c1).status_code, 200)
+        self.assertEqual(self.call("post", f"/api/requests/{r1}/complete", drv).status_code, 200)
         d = self.call("get", "/api/driver/dashboard", drv).get_json()
         self.assertEqual((d["job"]["id"], d["queue"], d["driver"]["availability"]), (r2, [], "busy"))
         # terminer la dernière : il redevient disponible
-        self.assertEqual(self.call("post", f"/api/requests/{r2}/complete", c2).status_code, 200)
+        self.assertEqual(self.call("post", f"/api/requests/{r2}/complete", drv).status_code, 200)
         self.assertEqual(self.call("get", "/api/driver/dashboard", drv).get_json()["driver"]["availability"], "available")
 
     def test_driver_history(self):
@@ -813,7 +814,7 @@ class TestSunrise(Base):
         self.assertEqual(self.call("get", "/api/driver/history", drv).get_json()["rides"], [])
         rid = self.call("post", "/api/requests", c, json={"lat": ABIDJAN[0], "lng": ABIDJAN[1], "destination_text": "Marché"}).get_json()["request"]["id"]
         self.call("post", f"/api/requests/{rid}/accept", drv)
-        self.call("post", f"/api/requests/{rid}/complete", c)
+        self.call("post", f"/api/requests/{rid}/complete", drv)
         h = self.call("get", "/api/driver/history", drv).get_json()
         self.assertEqual([(x["id"], x["status"], x["destination_text"]) for x in h["rides"]], [(rid, "completed", "Marché")])
         self.assertEqual((h["stats"]["completed"], h["stats"]["today"]), (1, 1))
@@ -1042,7 +1043,7 @@ class TestSunrise(Base):
         self.assertIn("Taxi", refused.get_json()["error"])
         self.assertEqual(self.call("get", "/api/requests/current", client).get_json()["request"]["status"], "open")
         self.assertEqual(self.call("post", f"/api/requests/{rid}/accept", v).status_code, 200)
-        self.call("post", f"/api/requests/{rid}/complete", client)
+        self.call("post", f"/api/requests/{rid}/complete", v)
         # sans préférence (« peu importe ») : tout le monde la voit
         r = self.call("post", "/api/requests", client, json=pos)
         rid2 = r.get_json()["request"]["id"]
@@ -1168,6 +1169,11 @@ class TestSunrise(Base):
         # le client annule
         self.assertEqual(self.call("post", f"/api/requests/{rid}/cancel", c).status_code, 200)
         self.assertEqual(self.call("post", f"/api/requests/{rid}/cancel", c).status_code, 409)
+        # après annulation : plus de demande « courante », le client peut en refaire une tout de suite
+        self.assertIsNone(self.call("get", "/api/requests/current", c).get_json()["request"])
+        again = self.call("post", "/api/requests", c, json={"lat": ABIDJAN[0], "lng": ABIDJAN[1]})
+        self.assertEqual(again.status_code, 201)
+        self.call("post", f"/api/requests/{again.get_json()['request']['id']}/cancel", c)
         # validations d'entrée
         bad = [{"lat": "abc", "lng": 1}, {"lat": 95, "lng": 0}, {}]
         for b in bad:

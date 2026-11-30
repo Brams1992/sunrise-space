@@ -2145,7 +2145,7 @@ def current_request():
     expire_requests(db)
     r = db.execute(
         """SELECT * FROM ride_requests WHERE client_id=?
-           AND (status IN ('open','accepted') OR (status IN ('completed','expired','cancelled') AND closed_at>?))
+           AND (status IN ('open','accepted') OR (status IN ('completed','expired') AND closed_at>?))
            ORDER BY id DESC LIMIT 1""",
         (g.user["id"], ts(now() - timedelta(minutes=2))),
     ).fetchone()
@@ -2290,11 +2290,11 @@ def rate_request(rid):
 
 
 @app.post("/api/requests/<int:rid>/complete")
-@auth_required("driver", "client")
+@auth_required("driver")
 def complete_request(rid):
+    """Seul le chauffeur de la course peut la terminer (le client peut seulement l'annuler)."""
     db = get_db()
-    col = "driver_id" if g.user["role"] == "driver" else "client_id"
-    r = db.execute(f"SELECT * FROM ride_requests WHERE id=? AND {col}=?", (rid, g.user["id"])).fetchone()
+    r = db.execute("SELECT * FROM ride_requests WHERE id=? AND driver_id=?", (rid, g.user["id"])).fetchone()
     if not r:
         return err("Course introuvable.", 404)
     if r["status"] != "accepted":

@@ -1379,7 +1379,7 @@ function empty(icon, title, text) {
 
 async function clientRequest() {
   $('#main').innerHTML = '<div id="reqbox"></div><div id="hist" class="stack"></div>';
-  let lastKey = null, destPick = null;   // destPick : point d'arrivée choisi (recherche ou carte)
+  let lastKey = null, destPick = null, redo = null;   // destPick : point d'arrivée choisi (recherche ou carte)
   let routeKm = null, routeSeq = 0;      // routeKm : kilomètres par la route (itinéraire), sinon estimation
   tarifLoad().then(() => priceNote());   // tarif officiel du serveur
 
@@ -1533,6 +1533,9 @@ async function clientRequest() {
       $('#reqform').onsubmit = submit;
       $('#btn-redetect').onclick = detectPosition;
       bindDestination();
+      if (redo) {   // demande annulée à l'instant : on réaffiche la même destination, un seul geste pour renvoyer
+        $('#dest').value = redo.dest; destPick = redo.pick; $('#vtype').value = redo.vtype; destNote(); redo = null;
+      }
       if (!freshGps()) detectPosition();
       return;
     }
@@ -1547,8 +1550,7 @@ async function clientRequest() {
         ${r.queued_behind ? `<div class="banner warn">Votre chauffeur termine d'abord ${r.queued_behind > 1 ? r.queued_behind + ' courses' : 'une course'}, puis viendra vous chercher. Vous pouvez suivre sa position.</div>` : ''}
         <div id="cmap" class="map" aria-label="Carte : votre position et le chauffeur"></div>
         <p id="ceta" class="muted">Recherche du chauffeur sur la carte…</p>${driverBlock(r.driver, r.id)}${where}
-        <button class="btn btn-ok btn-block" id="btn-done">J'ai terminé ma course</button>
-        <div class="row"><button class="btn btn-ghost btn-sm grow" id="btn-cancel">Annuler</button>
+        <div class="row"><button class="btn btn-ghost btn-sm grow" id="btn-cancel">Annuler la course</button>
         <button class="btn btn-ghost btn-sm grow" data-report="${r.driver.id}" data-name="${esc(r.driver.name)}">${ic('flag')} Signaler</button></div></section>`;
     } else {
       const label = { completed: ['🎉', 'Course terminée', 'Merci d\'avoir utilisé Sunrise Space.'], cancelled: ['✖️', 'Demande annulée', ''], expired: ['⌛', 'Demande expirée', "Aucun chauffeur n'a pu la prendre. Réessayez."] }[r.status] || ['', '', ''];
@@ -1560,8 +1562,11 @@ async function clientRequest() {
       const nb = $('#btn-new'); if (nb) nb.onclick = () => { lastKey = null; paint(null); };
     }
     if (r.status === 'accepted' && r.driver) initClientMap(r);
-    const c = $('#btn-cancel'); if (c) c.onclick = () => act(`/api/requests/${r.id}/cancel`, 'Demande annulée');
-    const d = $('#btn-done'); if (d) d.onclick = () => act(`/api/requests/${r.id}/complete`, 'Course terminée');
+    const c = $('#btn-cancel'); if (c) c.onclick = () => {
+      if (r.status === 'accepted' && !confirm('Annuler cette course ? Le chauffeur sera prévenu.')) return;
+      redo = { dest: r.destination_text || '', pick: r.dest_lat != null ? { lat: r.dest_lat, lng: r.dest_lng } : null, vtype: r.vehicle_type || 'any' };
+      act(`/api/requests/${r.id}/cancel`, 'Demande annulée. Vous pouvez en refaire une.');
+    };
   }
 
   async function act(url, msg) {
@@ -1690,7 +1695,20 @@ const jobMap = { job: null, cm: null, dm: null, dst: null, trip: null, tripLine:
 const reqMap = { dm: null };
 const cliMap = { req: null, cm: null, dm: null, line: null, lastFrom: null, lastAt: 0, busy: false, fitted: false };
 
+/* Plein écran du GPS chauffeur : s'active tout seul quand une course devient « en cours », avec un bouton pour en sortir. */
+let jobFull = false, fsJobId = null;
+function setJobFull(on) {
+  jobFull = !!on;
+  const w = $('#jobwrap');
+  if (w) w.classList.toggle('full', jobFull);
+  document.body.classList.toggle('fs-lock', jobFull && !!w);
+  const b = $('#btn-fs'); if (b) b.textContent = jobFull ? '✕ Quitter le plein écran' : '⛶ Plein écran';
+  if (state.map) { setTimeout(() => { try { state.map.invalidateSize(); } catch { /* rien */ } }, 120); }
+}
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && jobFull) setJobFull(false); });
+
 function destroyMap() {
+  document.body.classList.remove('fs-lock');
   if (state.map) { try { state.map.remove(); } catch { /* rien */ } }
   state.map = null; state.layers = null; state.meMarker = null; state.accCircle = null;
   Object.assign(jobMap, { job: null, cm: null, dm: null, dst: null, trip: null, tripLine: null, phase: 'pickup', line: null, lastFrom: null, lastAt: 0, busy: false, fitted: false });
@@ -1721,7 +1739,7 @@ async function fetchRoute(a, b) {
   } catch { return null; } finally { clearTimeout(timer); }
 }
 
-function setEta(html) { const el = $('#jobeta'); if (el) el.innerHTML = html; }
+function setEta(html) { ['#jobeta', '#jobeta-fs'].forEach((s) => { const el = $(s); if (el) el.innerHTML = html; }); }
 
 function newMap(elId) {
   const map = L.map(elId, { zoomControl: true });
@@ -1746,11 +1764,11 @@ function updateNavLinks() {
   const job = jobMap.job;
   if (!job) return;
   const t = jobTarget();
-  const la = $('#lnk-apple'), lg = $('#lnk-google'), nt = $('#navtarget');
-  if (la) la.href = appleLink(t.lat, t.lng);
-  if (lg) lg.href = mapsLink(t.lat, t.lng);
+  const nt = $('#navtarget');
+  $$('#lnk-apple, [data-nav="apple"]').forEach((a) => { a.href = appleLink(t.lat, t.lng); });
+  $$('#lnk-google, [data-nav="google"]').forEach((a) => { a.href = mapsLink(t.lat, t.lng); });
   if (nt) nt.textContent = t.dest ? '🏁 Navigation vers : la destination' : '🙋 Navigation vers : le client';
-  $$('#phaseseg [data-ph]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.ph === (t.dest ? 'dest' : 'pickup'))));
+  $$('#phaseseg [data-ph], #jobwrap [data-ph]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.ph === (t.dest ? 'dest' : 'pickup'))));
 }
 
 function setPhase(ph) {
@@ -1989,6 +2007,8 @@ async function driverHome() {
       <div class="grow"><p class="tiny muted">Mon statut</p><h2>${label}</h2><p class="muted tiny">${hint}</p><p style="margin-top:6px" id="locbadge">${d.availability === 'unavailable' ? '' : locBadge()}</p></div>
       <button class="switch ${d.availability === 'available' ? 'on' : ''}" id="btn-toggle" role="switch" aria-checked="${d.availability === 'available'}" aria-label="Je suis disponible" ${canToggle ? '' : 'disabled'}><span></span></button></section>`;
 
+    if (job && job.id !== fsJobId) { fsJobId = job.id; jobFull = true; }   // nouvelle course en cours : GPS en plein écran
+    if (!job) { fsJobId = null; jobFull = false; }
     if (job) {
       html += `<section class="card job stack"><h2>🛵 Course en cours</h2>
         <dl class="kv"><dt>Client</dt><dd>${esc(job.client_name)}</dd><dt>Départ</dt><dd>${esc(job.pickup_text || 'Position GPS du client (voir la carte)')}</dd><dt>Destination</dt><dd>${esc(job.destination_text || '—')}</dd>
@@ -1996,7 +2016,16 @@ async function driverHome() {
         <button class="btn btn-sm btn-block" data-call="${job.id}">${ic('phone')} Appeler le client (Sunrise)</button>
         <p class="tiny muted">🔒 Le numéro du client reste privé : l'appel passe par Sunrise.</p>
         ${hasDest(job) ? `<div class="seg" id="phaseseg" role="group" aria-label="Étape de la course"><button type="button" data-ph="pickup" aria-pressed="true">① Rejoindre le client</button><button type="button" data-ph="dest" aria-pressed="false">② Aller à la destination</button></div>` : ''}
-        <div id="jobmap" class="map" aria-label="Carte : votre position, le client et la destination"></div>
+        <div id="jobwrap" class="mapwrap${jobFull ? ' full' : ''}">
+          <div id="jobmap" class="map" aria-label="Carte : votre position, le client et la destination"></div>
+          <div class="fs-top"><p id="jobeta-fs" class="fs-eta">Calcul de l'itinéraire…</p><button type="button" class="fs-btn" id="btn-fs" data-fs="toggle" aria-label="Plein écran">${jobFull ? '✕ Quitter le plein écran' : '⛶ Plein écran'}</button></div>
+          <div class="fs-bottom">
+            ${hasDest(job) ? `<div class="seg" role="group" aria-label="Étape de la course"><button type="button" data-ph="pickup" aria-pressed="true">① Client</button><button type="button" data-ph="dest" aria-pressed="false">② Destination</button></div>` : ''}
+            <div class="row"><a class="btn btn-dark btn-sm grow" target="_blank" rel="noopener" data-nav="apple" href="${appleLink(job.lat, job.lng)}">${ic('compass')} Plans</a>
+              <a class="btn btn-dark btn-sm grow" target="_blank" rel="noopener" data-nav="google" href="${mapsLink(job.lat, job.lng)}">${ic('compass')} Google Maps</a></div>
+            <button class="btn btn-ok btn-block" data-act="complete" data-id="${job.id}">Course terminée</button>
+          </div>
+        </div>
         <p id="jobeta" class="muted">Calcul de l'itinéraire…</p>
         <p id="jobtrip" class="muted"></p>
         <p id="navtarget" class="tiny muted"></p>
@@ -2030,12 +2059,14 @@ async function driverHome() {
     }
     destroyMap();
     $('#dhome').innerHTML = html;
-    if (job) initJobMap(job);
+    if (job) { initJobMap(job); setJobFull(jobFull); }
     else if (d.approval === 'approved' && d.availability === 'available' && requests.length) initReqMap(requests);
   }
 
   $('#dhome').addEventListener('click', async (e) => {
-    const ph = e.target.closest('#phaseseg [data-ph]');
+    const fs = e.target.closest('[data-fs]');
+    if (fs) { setJobFull(!jobFull); return; }
+    const ph = e.target.closest('#phaseseg [data-ph], #jobwrap [data-ph]');
     if (ph) { setPhase(ph.dataset.ph); return; }
     const t = e.target.closest('#btn-toggle, [data-act]');
     if (!t) return;
