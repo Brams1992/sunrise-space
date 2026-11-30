@@ -478,3 +478,4 @@ button, a.btn, .chip, .bottomnav button { -webkit-tap-highlight-color: transpare
 .mapwrap.full .fs-bottom { display: grid; gap: 8px; position: absolute; left: 0; right: 0; bottom: 0; z-index: 1001; padding: 10px 10px calc(env(safe-area-inset-bottom, 0px) + 10px); background: linear-gradient(#0B1D3A00, #0B1D3Acc); }
 .mapwrap.full .fs-bottom .seg { background: #fff; }
 body.fs-lock { overflow: hidden; }
+.fs-badge { border: 0; border-radius: 12px; padding: 10px 12px; font: inherit; font-weight: 600; font-size: 14px; background: #FF7A1A; color: #fff; box-shadow: 0 2px 8px rgba(0,0,0,.3); cursor: pointer; }

@@ -2020,6 +2020,7 @@ async function driverHome() {
           <div id="jobmap" class="map" aria-label="Carte : votre position, le client et la destination"></div>
           <div class="fs-top"><p id="jobeta-fs" class="fs-eta">Calcul de l'itinéraire…</p><button type="button" class="fs-btn" id="btn-fs" data-fs="toggle" aria-label="Plein écran">${jobFull ? '✕ Quitter le plein écran' : '⛶ Plein écran'}</button></div>
           <div class="fs-bottom">
+            ${(requests.length || queue.length) ? `<button type="button" class="fs-badge" data-fs="off">🙋 ${requests.length ? `${requests.length} demande${requests.length > 1 ? 's' : ''} sur votre trajet` : ''}${requests.length && queue.length ? ' · ' : ''}${queue.length ? `⏳ ${queue.length} en attente` : ''} — voir</button>` : ''}
             ${hasDest(job) ? `<div class="seg" role="group" aria-label="Étape de la course"><button type="button" data-ph="pickup" aria-pressed="true">① Client</button><button type="button" data-ph="dest" aria-pressed="false">② Destination</button></div>` : ''}
             <div class="row"><a class="btn btn-dark btn-sm grow" target="_blank" rel="noopener" data-nav="apple" href="${appleLink(job.lat, job.lng)}">${ic('compass')} Plans</a>
               <a class="btn btn-dark btn-sm grow" target="_blank" rel="noopener" data-nav="google" href="${mapsLink(job.lat, job.lng)}">${ic('compass')} Google Maps</a></div>
@@ -2065,7 +2066,7 @@ async function driverHome() {
 
   $('#dhome').addEventListener('click', async (e) => {
     const fs = e.target.closest('[data-fs]');
-    if (fs) { setJobFull(!jobFull); return; }
+    if (fs) { setJobFull(fs.dataset.fs === 'off' ? false : !jobFull); return; }
     const ph = e.target.closest('#phaseseg [data-ph], #jobwrap [data-ph]');
     if (ph) { setPhase(ph.dataset.ph); return; }
     const t = e.target.closest('#btn-toggle, [data-act]');
