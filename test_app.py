@@ -1190,6 +1190,58 @@ class TestSunrise(Base):
         self.assertEqual(self.c.get("/api/inconnu").status_code, 404)
         self.assertEqual(self.c.get("/api/meta").get_json()["communes"][0], "Abobo")
 
+    def test_tarif_korhogo(self):
+        # formule : 225 + 200 FCFA/km + attente (5 min gratuites, puis 30 FCFA/min), arrondi aux 25 FCFA
+        self.assertEqual(sunrise.tarif_total(0), 225)
+        self.assertEqual(sunrise.tarif_total(1), 425)
+        self.assertEqual(sunrise.tarif_total(3), 825)
+        self.assertEqual(sunrise.tarif_total(1, 5), 425)      # 5 min : gratuites
+        self.assertEqual(sunrise.tarif_total(1, 8), 525)      # 3 min payantes = 90 FCFA (515 → 525)
+        self.assertEqual(sunrise.tarif_total(1.3), 475)       # 485 arrondi
+
+    def test_request_has_a_negotiable_estimate(self):
+        admin = self.login("0700000000", "admin-secret")
+        client, _ = self.register("client", "Awa Koné", "0707070707")
+        drv, did = self.register("driver", "Moussa Traoré", "0501010101")
+        self.call("post", f"/api/admin/drivers/{did}/approval", admin, json={"decision": "approved"})
+        korhogo = (9.4580, -5.6297)
+        self.call("post", "/api/driver/location", drv, json={"lat": korhogo[0] + 0.005, "lng": korhogo[1]})
+        self.call("put", "/api/driver/status", drv, json={"availability": "available"})
+
+        t = self.call("get", "/api/tarif", client).get_json()["tarif"]
+        self.assertEqual((t["base"], t["per_km"], t["free_wait_min"], t["wait_per_min"]), (225, 200, 5, 30))
+        self.assertEqual(self.call("get", "/api/tarif").status_code, 401)
+
+        dest = {"dest_lat": korhogo[0] + 0.027, "dest_lng": korhogo[1]}       # ≈ 3 km à vol d'oiseau
+        base = {"lat": korhogo[0], "lng": korhogo[1], "destination_text": "Marché", **dest}
+        straight = sunrise.haversine_km(korhogo[0], korhogo[1], dest["dest_lat"], dest["dest_lng"])
+
+        # itinéraire plausible fourni par le téléphone : retenu ; absurde (500 km) : on retombe sur vol d'oiseau × 1,3
+        r = self.call("post", "/api/requests", client, json={**base, "route_km": 3.6})
+        self.assertEqual(r.status_code, 201, r.get_json())
+        req = r.get_json()["request"]
+        self.assertEqual((req["est_km"], req["est_price"]), (3.6, sunrise.tarif_total(3.6)))
+        self.call("post", f"/api/requests/{req['id']}/cancel", client)
+        r = self.call("post", "/api/requests", client, json={**base, "route_km": 500})
+        req = r.get_json()["request"]
+        self.assertEqual(req["est_km"], round(straight * sunrise.ROUTE_FACTOR, 1))
+        self.assertEqual(req["est_price"], sunrise.tarif_total(req["est_km"]))
+
+        # le chauffeur voit le prix indicatif, et l'écran de paiement le propose (le montant reste libre)
+        shown = self.call("get", "/api/driver/dashboard", drv).get_json()["requests"][0]
+        self.assertEqual(shown["est_price"], req["est_price"])
+        self.assertEqual(self.call("post", f"/api/requests/{req['id']}/accept", drv).status_code, 200)
+        self.call("post", f"/api/requests/{req['id']}/complete", drv)
+        pay = self.call("get", f"/api/requests/{req['id']}/payment", client).get_json()
+        self.assertEqual((pay["est_km"], pay["est_price"]), (req["est_km"], req["est_price"]))
+        self.assertEqual(pay["tarif"]["wait_per_min"], 30)
+
+        # sans destination : pas de prix indicatif, tout marche comme avant
+        self.call("put", "/api/driver/status", drv, json={"availability": "available"})
+        r = self.call("post", "/api/requests", client, json={"lat": korhogo[0], "lng": korhogo[1]})
+        self.assertEqual(r.status_code, 201)
+        self.assertIsNone(r.get_json()["request"]["est_price"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

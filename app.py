@@ -52,6 +52,16 @@ REQUEST_TTL_MIN = 30         # une demande non prise expire après 30 min
 TOKEN_TTL_DAYS = 7
 VEHICLE_TYPES = {"moto": "Moto-taxi", "voiture": "Taxi (voiture)", "tricycle": "Tricycle"}
 NEARBY_RADIUS_KM = 15.0      # rayon par défaut de recherche
+
+# --- Tarif des courses (Korhogo : pas d'embouteillages, donc le trajet n'est pas facturé au temps) ---
+# Prix indicatif = base + kilomètres + attente au-delà des minutes gratuites. Il reste DISCUTABLE :
+# le client et le chauffeur s'accordent ensuite sur le montant réel (paiement proposé puis validé).
+TARIF_BASE = 225               # prise en charge (FCFA)
+TARIF_PAR_KM = 200             # FCFA par kilomètre
+TARIF_ATTENTE_GRATUITE_MIN = 5 # minutes d'attente offertes
+TARIF_ATTENTE_PAR_MIN = 30     # FCFA par minute d'attente, après les minutes gratuites
+TARIF_ARRONDI = 25             # le total est arrondi aux 25 FCFA les plus proches
+ROUTE_FACTOR = 1.3             # kilomètres par la route ≈ vol d'oiseau × 1,3 (si l'itinéraire exact n'est pas connu)
 MAX_LOGIN_FAILS = 5
 LOGIN_LOCK_SECONDS = 300
 
@@ -436,6 +446,8 @@ def init_db(create_admin=True):
         ensure_column(db, "ride_requests", "rating_comment", "TEXT")
         ensure_column(db, "ride_requests", "dest_lat", "REAL")
         ensure_column(db, "ride_requests", "dest_lng", "REAL")
+        ensure_column(db, "ride_requests", "est_km", "REAL")
+        ensure_column(db, "ride_requests", "est_price", "INTEGER")
         if get_setting(db, "calls_v2") != "1":
             # les appels sont éphémères : on recrée leurs tables pour que request_id soit facultatif (appels de l'admin)
             db.execute("DROP TABLE IF EXISTS call_signals")
@@ -519,6 +531,33 @@ def haversine_km(lat1, lng1, lat2, lng2):
     dl = math.radians(lng2 - lng1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return 2 * r * math.asin(math.sqrt(a))
+
+
+def tarif_total(km, attente_min=0):
+    """Prix indicatif d'une course : base + km × tarif + attente payante, arrondi aux 25 FCFA."""
+    attente = max(0.0, float(attente_min or 0) - TARIF_ATTENTE_GRATUITE_MIN) * TARIF_ATTENTE_PAR_MIN
+    brut = TARIF_BASE + TARIF_PAR_KM * max(0.0, float(km)) + attente
+    return int(brut / TARIF_ARRONDI + 0.5) * TARIF_ARRONDI
+
+
+def tarif_public():
+    return {"base": TARIF_BASE, "per_km": TARIF_PAR_KM, "free_wait_min": TARIF_ATTENTE_GRATUITE_MIN,
+            "wait_per_min": TARIF_ATTENTE_PAR_MIN, "round": TARIF_ARRONDI, "route_factor": ROUTE_FACTOR}
+
+
+def estimate_trip(coords, dest, route_km=None):
+    """(km par la route, prix indicatif). On prend l'itinéraire calculé par le téléphone s'il est plausible,
+    sinon le vol d'oiseau × ROUTE_FACTOR."""
+    straight = haversine_km(coords[0], coords[1], dest[0], dest[1])
+    km = straight * ROUTE_FACTOR
+    try:
+        rk = float(route_km)
+        if straight * 0.95 <= rk <= max(straight * 3, 2.0):
+            km = rk
+    except (TypeError, ValueError):
+        pass
+    km = round(km, 1)
+    return km, tarif_total(km)
 
 
 def normalize_phone(raw):
@@ -1141,6 +1180,7 @@ def serialize_request_for_driver(r, dlat, dlng, reveal):
         "vehicle_type": r["vehicle_type"], "client_name": r["client_name"] if reveal else (r["client_name"].split() or ["Client"])[0],
         "age_min": minutes_ago(r["created_at"]),
         "dest_lat": r["dest_lat"], "dest_lng": r["dest_lng"],
+        "est_km": r["est_km"], "est_price": r["est_price"],
         "trip_km": round(haversine_km(r["lat"], r["lng"], r["dest_lat"], r["dest_lng"]), 1) if r["dest_lat"] is not None else None,
     }
     if dlat is not None:
@@ -1192,6 +1232,7 @@ def driver_history():
             "pickup_text": r["pickup_text"], "destination_text": r["destination_text"],
             "vehicle_type": r["vehicle_type"], "rating": r["rating"],
             "accepted_at": r["accepted_at"], "closed_at": r["closed_at"], "created_at": r["created_at"],
+            "est_price": r["est_price"],
             "trip_km": round(haversine_km(r["lat"], r["lng"], r["dest_lat"], r["dest_lng"]), 1) if r["dest_lat"] is not None else None,
         })
     stats = {
@@ -1660,7 +1701,7 @@ def push_fcm_remove():
     return jsonify({"ok": True})
 
 
-def notify_drivers_of_request(db, rid, lat, lng, wanted, pickup, trip_km=None):
+def notify_drivers_of_request(db, rid, lat, lng, wanted, pickup, trip_km=None, est_price=None):
     """Nouvelle demande : on prévient les chauffeurs disponibles à moins de 15 km de leur dernière position connue."""
     fresh = ts(now() - timedelta(hours=PUSH_DRIVER_MAX_AGE_H))
     rows = db.execute(
@@ -1685,6 +1726,8 @@ def notify_drivers_of_request(db, rid, lat, lng, wanted, pickup, trip_km=None):
     for km, uid, chain in cand[:30]:
         where = f" · {pickup}" if pickup else ""
         trip = f" · trajet ≈ {trip_km:.1f} km" if trip_km is not None else ""
+        if est_price:
+            trip += f" · ≈ {fcfa(est_price)} (discutable)"
         if chain:
             notify_users(db, [uid], "🙋 Demande sur votre trajet", f"À {km:.1f} km de la destination de votre client actuel{where}{trip}", tag=f"req-{rid}", urgent=True)
         else:
@@ -1753,6 +1796,7 @@ def serialize_request_for_client(db, r):
         "lat": r["lat"], "lng": r["lng"], "age_min": minutes_ago(r["created_at"]),
         "vehicle_type": r["vehicle_type"], "driver": None, "rating": r["rating"],
         "dest_lat": r["dest_lat"], "dest_lng": r["dest_lng"],
+        "est_km": r["est_km"], "est_price": r["est_price"],
     }
     if r["status"] == "completed" and r["driver_id"]:
         out["payment"] = pay_summary(db, r["id"], r["client_id"])
@@ -1977,6 +2021,12 @@ def call_end(cid):
     return jsonify({"ok": True})
 
 
+@app.get("/api/tarif")
+@auth_required("client", "driver", "admin")
+def tarif_info():
+    return jsonify({"tarif": tarif_public()})
+
+
 @app.post("/api/requests")
 @auth_required("client")
 def create_request():
@@ -1994,6 +2044,9 @@ def create_request():
             return err("Destination invalide.")
         if haversine_km(coords[0], coords[1], dest[0], dest[1]) > MAX_TRIP_KM:
             return err(f"Destination trop éloignée (plus de {MAX_TRIP_KM} km).")
+    est_km = est_price = None        # prix indicatif (discutable) : seulement si l'arrivée est connue
+    if dest:
+        est_km, est_price = estimate_trip(coords, dest, data.get("route_km"))
     db = get_db()
     expire_requests(db)
     sweep_ghost_drivers(db)
@@ -2003,17 +2056,17 @@ def create_request():
     if active:
         return err("Vous avez déjà une demande en cours.", 409)
     new_id = db.insert(
-        """INSERT INTO ride_requests(client_id,lat,lng,pickup_text,destination_text,note,vehicle_type,created_at,dest_lat,dest_lng)
-           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO ride_requests(client_id,lat,lng,pickup_text,destination_text,note,vehicle_type,created_at,dest_lat,dest_lng,est_km,est_price)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
         (g.user["id"], coords[0], coords[1], clean(data.get("pickup_text"), 120),
          clean(data.get("destination_text"), 120), clean(data.get("note"), 200), wanted, ts(),
-         dest[0] if dest else None, dest[1] if dest else None),
+         dest[0] if dest else None, dest[1] if dest else None, est_km, est_price),
     )
     db.commit()
     r = db.execute("SELECT * FROM ride_requests WHERE id=?", (new_id,)).fetchone()
     try:
         notify_drivers_of_request(db, new_id, coords[0], coords[1], wanted, clean(data.get("pickup_text"), 60),
-                                  haversine_km(coords[0], coords[1], dest[0], dest[1]) if dest else None)
+                                  haversine_km(coords[0], coords[1], dest[0], dest[1]) if dest else None, est_price)
     except Exception:
         app.logger.exception("push demande")
     return jsonify({"request": serialize_request_for_client(db, r)}), 201
@@ -2390,7 +2443,7 @@ def ride_payment_state(rid):
                and not (summary and summary["status"] == "accepted"))
     return jsonify({"payment": summary, "can_propose": can, "other_name": other_name(db, peer) if peer else "—",
                     "balance": wallet_balance(db, uid), "role": g.user["role"], "min": WALLET_MIN, "max": WALLET_MAX,
-                    "ride_status": r["status"]})
+                    "ride_status": r["status"], "est_km": r["est_km"], "est_price": r["est_price"], "tarif": tarif_public()})
 
 
 @app.post("/api/requests/<int:rid>/payment")

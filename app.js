@@ -837,6 +837,15 @@ function openTab(role, tab) {
 }
 
 /* ---------- Portefeuille (solde Sunrise) ---------- */
+/* Tarif de Korhogo (mêmes valeurs que le serveur ; /api/tarif les remplace au chargement) :
+   base + km × tarif + attente payante après les minutes gratuites. Le prix reste discutable. */
+const TARIF = { base: 225, per_km: 200, free_wait_min: 5, wait_per_min: 30, round: 25, route_factor: 1.3 };
+const tarifTotal = (km, wait = 0) => {
+  const brut = TARIF.base + TARIF.per_km * Math.max(0, km) + Math.max(0, wait - TARIF.free_wait_min) * TARIF.wait_per_min;
+  return Math.floor(brut / TARIF.round + 0.5) * TARIF.round;
+};
+const tarifRule = () => `${TARIF.base} FCFA de base + ${TARIF.per_km} FCFA/km. Attente : ${TARIF.free_wait_min} premières minutes gratuites, puis ${TARIF.wait_per_min} FCFA/min.`;
+const tarifLoad = () => api('/api/tarif').then((d) => { if (d && d.tarif) Object.assign(TARIF, d.tarif); }).catch(() => {});
 const fcfa = (n) => `${Math.round(Number(n) || 0).toLocaleString('fr-FR').replace(/[\u202f\u00a0]/g, ' ')} FCFA`;
 const fdate = (t) => (t ? `${t.slice(8, 10)}/${t.slice(5, 7)} ${t.slice(11, 16)}` : '');
 const REQ_ST = { pending: ['En attente', 'sun'], approved: ['Validée', 'ok'], rejected: ['Refusée', 'bad'], cancelled: ['Annulée', ''], paid: ['Envoyé', 'ok'] };
@@ -969,12 +978,19 @@ async function payModal(rid, after) {
     $('#pm-close', m.el).onclick = () => m.close();
     return;
   }
-  moneyForm(client ? 'Régler avec mon solde' : 'Demander le paiement',
+  if (d.tarif) Object.assign(TARIF, d.tarif);
+  const hasEst = d.est_km != null && d.est_price != null;
+  const fields = [['amount', 'Montant convenu (FCFA)', 'Ex. 1500', `inputmode="numeric" required${hasEst ? ` value="${d.est_price}"` : ''}`]];
+  if (hasEst) fields.push(['wait', 'Minutes d\'attente (facultatif)', `Ex. 8 (${TARIF.free_wait_min} min gratuites)`, 'inputmode="numeric"']);
+  const m = moneyForm(client ? 'Régler avec mon solde' : 'Demander le paiement',
     `<p class="muted">${client ? `Indiquez le montant convenu avec ${who}. Il devra le valider, puis ce montant sera retiré de votre solde (<b>${fcfa(d.balance)}</b>).`
-                              : `Indiquez le montant convenu avec ${who}. Il devra le valider : vous recevez alors le montant en entier sur votre solde.`}</p>`,
-    [['amount', 'Montant convenu (FCFA)', 'Ex. 1500', 'inputmode="numeric" required']],
+                              : `Indiquez le montant convenu avec ${who}. Il devra le valider : vous recevez alors le montant en entier sur votre solde.`}</p>
+      ${hasEst ? `<p class="banner">💰 Prix indicatif : <b>${fcfa(d.est_price)}</b> (${String(d.est_km).replace('.', ',')} km). <span class="tiny">${esc(tarifRule())} Le montant reste discutable : modifiez-le selon ce que vous avez convenu.</span></p>` : ''}`,
+    fields,
     client ? 'Proposer le paiement' : 'Demander le paiement',
     async (f) => { await api(`/api/requests/${rid}/payment`, { method: 'POST', body: { amount: f.amount.value } }); toast('Proposition envoyée. En attente de l\'autre personne.'); fin(); });
+  const wf = hasEst && $('#mf', m.el);
+  if (wf) wf.wait.addEventListener('input', () => { wf.amount.value = tarifTotal(d.est_km, parseInt(wf.wait.value, 10) || 0); });
 }
 
 /* Administrateur : onglet Finances */
@@ -1364,6 +1380,26 @@ function empty(icon, title, text) {
 async function clientRequest() {
   $('#main').innerHTML = '<div id="reqbox"></div><div id="hist" class="stack"></div>';
   let lastKey = null, destPick = null;   // destPick : point d'arrivée choisi (recherche ou carte)
+  let routeKm = null, routeSeq = 0;      // routeKm : kilomètres par la route (itinéraire), sinon estimation
+  tarifLoad().then(() => priceNote());   // tarif officiel du serveur
+
+  function priceNote() {
+    const b = $('#pricebox');
+    if (!b) return;
+    const rule = `<span class="tiny">${esc(tarifRule())}</span>`;
+    if (!destPick || !state.pos) {
+      routeKm = null;
+      b.innerHTML = `💰 <b>Tarif à Korhogo</b><br>${rule}<br><span class="tiny">Choisissez la destination pour voir le prix indicatif. Le prix reste discutable avec le chauffeur.</span>`;
+      return;
+    }
+    const seq = ++routeSeq;
+    const show = (km, exact) => {
+      routeKm = km;
+      b.innerHTML = `💰 Prix indicatif : <b>≈ ${fcfa(tarifTotal(km))}</b> <span class="tiny">(${kmFr(km)} km${exact ? ' par la route' : ', estimé'})</span><br>${rule}<br><span class="tiny">Ce prix est une base : il reste discutable avec le chauffeur.</span>`;
+    };
+    show(Math.round(distKm(state.pos, destPick) * TARIF.route_factor * 10) / 10, false);
+    fetchRoute(state.pos, destPick).then((rt) => { if (rt && seq === routeSeq && destPick) show(rt.km, true); });
+  }
 
   function destNote() {
     const n = $('#dnote');
@@ -1372,6 +1408,7 @@ async function clientRequest() {
     n.textContent = destPick
       ? `✅ Destination placée sur la carte${km != null ? ` · environ ${km.toFixed(1).replace('.', ',')} km` : ''}. Le chauffeur verra la distance et l'itinéraire.`
       : 'Astuce : choisissez un lieu proposé ou placez-le sur la carte, le chauffeur verra la distance et l\'itinéraire.';
+    priceNote();
   }
 
   function bindDestination() {
@@ -1442,6 +1479,7 @@ async function clientRequest() {
         <div class="sugs" id="dsug" hidden></div>
         <button type="button" class="btn btn-ghost btn-sm" id="btn-pick" style="justify-self:start">📍 Choisir la destination sur la carte</button>
         <p class="tiny muted" id="dnote"></p>
+        <div class="banner" id="pricebox"></div>
         <label>Quel véhicule ?<select name="vtype" id="vtype"><option value="any">Peu importe (le plus proche)</option>${Object.entries(VEHICLES).map(([k, v]) => `<option value="${k}"${state.wantType === k ? ' selected' : ''}>${v.icon} ${esc(v.label)}</option>`).join('')}</select></label>
         <p class="tiny muted" id="vhint"></p>
         <p class="banner bad" id="req-err" role="alert" hidden></p>
@@ -1495,7 +1533,7 @@ async function clientRequest() {
       return;
     }
     const wantedLabel = r.vehicle_type && r.vehicle_type !== 'any' ? `${veh(r.vehicle_type).icon} ${esc(veh(r.vehicle_type).label)}` : 'Peu importe';
-    const where = `<dl class="kv"><dt>Véhicule</dt><dd>${wantedLabel}</dd><dt>Départ</dt><dd>${esc(r.pickup_text || 'Ma position (GPS)')}</dd><dt>Destination</dt><dd>${esc(r.destination_text || '—')}</dd>${r.note ? `<dt>Précision</dt><dd>${esc(r.note)}</dd>` : ''}</dl>`;
+    const where = `<dl class="kv"><dt>Véhicule</dt><dd>${wantedLabel}</dd><dt>Départ</dt><dd>${esc(r.pickup_text || 'Ma position (GPS)')}</dd><dt>Destination</dt><dd>${esc(r.destination_text || '—')}</dd>${r.est_price ? `<dt>Prix indicatif</dt><dd>≈ ${fcfa(r.est_price)} <span class="tiny muted">(discutable avec le chauffeur)</span></dd>` : ''}${r.note ? `<dt>Précision</dt><dd>${esc(r.note)}</dd>` : ''}</dl>`;
     if (r.status === 'open') {
       box.innerHTML = `<section class="card stack"><h2><span class="pulse"></span>Recherche d'un chauffeur…</h2>
         <p class="muted">Demande envoyée <span id="age">${esc(ago(r.age_min))}</span>. Elle expire au bout de 30 minutes.</p>${where}
@@ -1541,7 +1579,7 @@ async function clientRequest() {
       if (p.accuracy > 150 && !confirm(`Votre position est approximative (±${p.accuracy} m). Le chauffeur risque de ne pas vous trouver. Envoyer quand même ?`)) {
         throw new Error("Demande non envoyée. Sortez à l'air libre, touchez « Actualiser ma position », puis réessayez.");
       }
-      await api('/api/requests', { method: 'POST', body: { lat: p.lat, lng: p.lng, accuracy: p.accuracy, pickup_text: '', destination_text: dest, note: '', vehicle_type: f.vtype.value, ...(destPick ? { dest_lat: destPick.lat, dest_lng: destPick.lng } : {}) } });
+      await api('/api/requests', { method: 'POST', body: { lat: p.lat, lng: p.lng, accuracy: p.accuracy, pickup_text: '', destination_text: dest, note: '', vehicle_type: f.vtype.value, ...(destPick ? { dest_lat: destPick.lat, dest_lng: destPick.lng, ...(routeKm != null ? { route_km: routeKm } : {}) } : {}) } });
       state.wantType = f.vtype.value === 'any' ? '' : f.vtype.value;
       toast('Demande envoyée !'); lastKey = null; load();
     } catch (e) { err.textContent = e.message; err.hidden = false; }
@@ -1895,7 +1933,7 @@ async function driverHistory() {
     <div class="row">${box(stats.today, 'Aujourd\'hui')}${box(stats.week, '7 jours')}${box(stats.completed, 'Terminées')}</div>
     ${rides.length ? '<div class="list">' + rides.map((r) => `<article class="card item">
       <h3>${esc(r.client_name)} <span class="chip ${ST[r.status][1]}">${ST[r.status][0]}</span>${r.rating ? `<span class="chip sun">${'★'.repeat(r.rating)}</span>` : ''}</h3>
-      <dl class="kv"><dt>Départ</dt><dd>${esc(r.pickup_text || 'Position du client')}</dd><dt>Destination</dt><dd>${esc(r.destination_text || '—')}</dd>${r.trip_km != null ? `<dt>Trajet</dt><dd>≈ ${kmFr(r.trip_km)} km</dd>` : ''}</dl>
+      <dl class="kv"><dt>Départ</dt><dd>${esc(r.pickup_text || 'Position du client')}</dd><dt>Destination</dt><dd>${esc(r.destination_text || '—')}</dd>${r.trip_km != null ? `<dt>Trajet</dt><dd>≈ ${kmFr(r.trip_km)} km</dd>` : ''}${r.est_price ? `<dt>Prix indicatif</dt><dd>≈ ${fcfa(r.est_price)}</dd>` : ''}</dl>
       <p class="tiny muted">${esc(when(r))}</p>
       ${r.status === 'completed' ? (r.payment && r.payment.status === 'accepted' ? `<span class="chip ok">✅ Réglée ${fcfa(r.payment.amount)}</span>` : `<button class="btn btn-ghost btn-sm" data-pay="${r.id}">💰 ${r.payment ? (r.payment.mine ? 'Proposition envoyée' : 'Paiement à valider') : 'Demander le paiement'}</button>`) : ''}</article>`).join('') + '</div>' : empty('🧾', 'Aucune course pour le moment', 'Vos courses acceptées apparaîtront ici.')}</div>`;
   $('#main').onclick = (e) => {
@@ -1906,6 +1944,7 @@ async function driverHistory() {
 
 async function driverHome() {
   $('#main').innerHTML = '<div id="dhome" class="stack"><div class="empty"><p>Chargement…</p></div></div>';
+  tarifLoad();
   let sig = null, last = null, seen = null;
 
   async function load(force) {
@@ -1949,7 +1988,7 @@ async function driverHome() {
     if (job) {
       html += `<section class="card job stack"><h2>🛵 Course en cours</h2>
         <dl class="kv"><dt>Client</dt><dd>${esc(job.client_name)}</dd><dt>Départ</dt><dd>${esc(job.pickup_text || 'Position GPS du client (voir la carte)')}</dd><dt>Destination</dt><dd>${esc(job.destination_text || '—')}</dd>
-        ${job.note ? `<dt>Précision</dt><dd>${esc(job.note)}</dd>` : ''}${job.distance_km != null ? `<dt>Distance</dt><dd>${fmtDist(job.distance_km)}</dd>` : ''}</dl>
+        ${job.est_price ? `<dt>Prix indicatif</dt><dd>≈ ${fcfa(job.est_price)} <span class="tiny muted">(discutable · attente : ${TARIF.free_wait_min} min gratuites, puis ${TARIF.wait_per_min} FCFA/min)</span></dd>` : ''}${job.note ? `<dt>Précision</dt><dd>${esc(job.note)}</dd>` : ''}${job.distance_km != null ? `<dt>Distance</dt><dd>${fmtDist(job.distance_km)}</dd>` : ''}</dl>
         <button class="btn btn-sm btn-block" data-call="${job.id}">${ic('phone')} Appeler le client (Sunrise)</button>
         <p class="tiny muted">🔒 Le numéro du client reste privé : l'appel passe par Sunrise.</p>
         ${hasDest(job) ? `<div class="seg" id="phaseseg" role="group" aria-label="Étape de la course"><button type="button" data-ph="pickup" aria-pressed="true">① Rejoindre le client</button><button type="button" data-ph="dest" aria-pressed="false">② Aller à la destination</button></div>` : ''}
@@ -1981,7 +2020,7 @@ async function driverHome() {
       else if (!requests.length) html += empty('🌅', 'Aucune demande pour le moment', 'Restez disponible : les nouvelles demandes apparaissent ici automatiquement.');
       else html += '<p class="muted tiny">🔒 Le numéro du client n\'est jamais affiché : après acceptation, vous l\'appelez via Sunrise.</p><div id="reqmap" class="map" aria-label="Carte des demandes"></div><div class="list">' + requests.map((r) => `<article class="card item">
           <h3>${esc(r.client_name)} <span class="chip sun" id="rq-d-${r.id}">${fmtDist(r.distance_km)}</span>${r.vehicle_type && r.vehicle_type !== 'any' ? `<span class="chip">Demande : ${veh(r.vehicle_type).icon} ${esc(veh(r.vehicle_type).short)}</span>` : ''}</h3>
-          <dl class="kv"><dt>Départ</dt><dd>${esc(r.pickup_text || 'Position du client')}</dd><dt>Destination</dt><dd>${esc(r.destination_text || '—')}</dd>${r.trip_km != null ? `<dt>Trajet</dt><dd>🏁 environ ${kmFr(r.trip_km)} km <span class="tiny muted">(à vol d'oiseau)</span></dd>` : ''}${r.note ? `<dt>Précision</dt><dd>${esc(r.note)}</dd>` : ''}</dl>
+          <dl class="kv"><dt>Départ</dt><dd>${esc(r.pickup_text || 'Position du client')}</dd><dt>Destination</dt><dd>${esc(r.destination_text || '—')}</dd>${r.trip_km != null ? `<dt>Trajet</dt><dd>🏁 environ ${kmFr(r.trip_km)} km <span class="tiny muted">(à vol d'oiseau)</span></dd>` : ''}${r.est_price ? `<dt>Prix indicatif</dt><dd>💰 ≈ ${fcfa(r.est_price)} <span class="tiny muted">(discutable)</span></dd>` : ''}${r.note ? `<dt>Précision</dt><dd>${esc(r.note)}</dd>` : ''}</dl>
           <p class="tiny muted" id="rq-a-${r.id}">Demandé ${esc(ago(r.age_min))}</p>
           <div class="actions"><button class="btn grow" data-act="accept" data-id="${r.id}">${ic('check')} Accepter la course</button></div></article>`).join('') + '</div>';
     }
