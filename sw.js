@@ -1,7 +1,7 @@
 // Service worker Sunrise Space : l'application s'ouvre même avec un réseau faible.
 // Les appels /api ne sont JAMAIS mis en cache (positions et statuts doivent être frais).
-const CACHE = "sunrise-space-v32";
-const SHELL = ["/", "/style.css", "/app.js", "/manifest.webmanifest", "/icon.svg",
+const CACHE = "sunrise-space-v33";
+const SHELL = ["/", "/style.css", "/app.js", "/noel.js", "/manifest.webmanifest", "/icon.svg",
                "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (e) => {

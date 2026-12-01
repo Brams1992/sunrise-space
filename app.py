@@ -793,7 +793,7 @@ def compress(resp):
 
 # --- Pages / méta -------------------------------------------------------------
 PUBLIC_FILES = {
-    "index.html", "bienvenue.html", "bienvenue.js", "app.js", "style.css", "sw.js", "manifest.webmanifest",
+    "index.html", "bienvenue.html", "bienvenue.js", "app.js", "noel.js", "style.css", "sw.js", "manifest.webmanifest",
     "icon.svg", "icon-192.png", "icon-512.png", "icon-maskable-512.png", "favicon-32.png", "og-image.png",
     "confidentialite.html", "conditions.html", "suppression-compte.html", "404.html", "fondateur.jpg",
 }

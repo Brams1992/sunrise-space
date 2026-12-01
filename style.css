@@ -479,3 +479,24 @@ button, a.btn, .chip, .bottomnav button { -webkit-tap-highlight-color: transpare
 .mapwrap.full .fs-bottom .seg { background: #fff; }
 body.fs-lock { overflow: hidden; }
 .fs-badge { border: 0; border-radius: 12px; padding: 10px 12px; font: inherit; font-weight: 600; font-size: 14px; background: #FF7A1A; color: #fff; box-shadow: 0 2px 8px rgba(0,0,0,.3); cursor: pointer; }
+
+/* ===== Thème de fin d'année (activé par noel.js du 1er décembre au 3 janvier) ===== */
+html.noel {
+  --night: #12352B;      /* vert sapin */
+  --night-2: #1E5A46;
+  --sun: #D2392F;        /* rouge de Noël (boutons principaux) */
+  --sun-2: #F0653A;
+  --gold: #FFC83D;
+  --cream: #FFF9F0;
+  --line: #EAD9C2;
+  --danger: #7F1D1D;     /* rouge foncé pour rester distinct des boutons principaux */
+}
+html.noel .topbar { border-bottom: 3px solid var(--gold); }
+html.noel .topbar .brand::after { content: "🎄"; font-size: 1.1rem; margin-left: 2px; }
+html.noel .hero::after { content: "❄  ✨  🎄  ✨  ❄"; display: block; margin-top: 10px; letter-spacing: 6px; font-size: .95rem; opacity: .9; }
+html.noel .btn:not(.btn-ghost):not(.btn-ok):not(.btn-danger):not(.btn-dark):not(.btn-wa) { background: linear-gradient(135deg, #D2392F, #B02A22); }
+.snow { position: fixed; inset: 0; pointer-events: none; z-index: 40; overflow: hidden; }
+.snow i { position: absolute; top: -12px; border-radius: 50%; background: #fff; box-shadow: 0 0 6px rgba(255, 255, 255, .8); animation: snowfall linear infinite; }
+@keyframes snowfall { from { transform: translate3d(0, -12px, 0); } 50% { transform: translate3d(18px, 55vh, 0); } to { transform: translate3d(-10px, 105vh, 0); } }
+body.fs-lock .snow { display: none; }
+@media (prefers-reduced-motion: reduce) { .snow { display: none; } }
