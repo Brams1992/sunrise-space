@@ -54,13 +54,13 @@ VEHICLE_TYPES = {"moto": "Moto-taxi", "voiture": "Taxi (voiture)", "tricycle": "
 NEARBY_RADIUS_KM = 15.0      # rayon par défaut de recherche
 
 # --- Tarif des courses (Korhogo : pas d'embouteillages, donc le trajet n'est pas facturé au temps) ---
-# Prix indicatif : moins de 3 km = forfait de 1000 FCFA ; à partir de 3 km = prise en charge 500 + 250 FCFA par km
-# (ex. 4 km → 500 + 250×4 = 1500). Pas de frais d'attente. Il reste DISCUTABLE :
+# Prix indicatif : moins de 3 km = forfait de 1000 FCFA ; à partir de 3 km = prise en charge 500 + 350 FCFA par km
+# (ex. 4 km → 500 + 350×4 = 1900). Pas de frais d'attente. Il reste DISCUTABLE :
 # le client et le chauffeur s'accordent ensuite sur le montant réel (paiement proposé puis validé).
 TARIF_SEUIL_KM = 3             # en dessous de ce seuil (km) : forfait ; à partir du seuil : base + km × tarif
 TARIF_FORFAIT = 1000           # forfait pour une course de moins de TARIF_SEUIL_KM (FCFA)
 TARIF_BASE = 500               # prise en charge (FCFA), pour les courses >= TARIF_SEUIL_KM
-TARIF_PAR_KM = 250             # FCFA par kilomètre, pour les courses >= TARIF_SEUIL_KM
+TARIF_PAR_KM = 350             # FCFA par kilomètre, pour les courses >= TARIF_SEUIL_KM
 TARIF_ARRONDI = 25             # le total est arrondi aux 25 FCFA les plus proches
 ROUTE_FACTOR = 1.3             # kilomètres par la route ≈ vol d'oiseau × 1,3 (si l'itinéraire exact n'est pas connu)
 MAX_LOGIN_FAILS = 5
@@ -535,7 +535,7 @@ def haversine_km(lat1, lng1, lat2, lng2):
 
 
 def tarif_total(km):
-    """Prix indicatif d'une course : moins de 3 km = forfait 1000 ; sinon 500 + 250 × km, arrondi aux 25 FCFA."""
+    """Prix indicatif d'une course : moins de 3 km = forfait 1000 ; sinon 500 + 350 × km, arrondi aux 25 FCFA."""
     km = max(0.0, float(km))
     brut = TARIF_FORFAIT if km < TARIF_SEUIL_KM else TARIF_BASE + TARIF_PAR_KM * km
     return int(brut / TARIF_ARRONDI + 0.5) * TARIF_ARRONDI

@@ -1210,13 +1210,13 @@ class TestSunrise(Base):
         self.assertEqual(self.c.get("/api/meta").get_json()["communes"][0], "Abobo")
 
     def test_tarif_korhogo(self):
-        # moins de 3 km : forfait 1000 ; à partir de 3 km : 500 + 250 FCFA/km ; pas de frais d'attente
+        # moins de 3 km : forfait 1000 ; à partir de 3 km : 500 + 350 FCFA/km ; pas de frais d'attente
         self.assertEqual(sunrise.tarif_total(0), 1000)
         self.assertEqual(sunrise.tarif_total(1), 1000)
         self.assertEqual(sunrise.tarif_total(2.9), 1000)
-        self.assertEqual(sunrise.tarif_total(3), 1250)        # 500 + 250×3
-        self.assertEqual(sunrise.tarif_total(4), 1500)        # exemple : 500 + 250×4
-        self.assertEqual(sunrise.tarif_total(3.6), 1400)      # 500 + 900
+        self.assertEqual(sunrise.tarif_total(3), 1550)        # 500 + 350×3
+        self.assertEqual(sunrise.tarif_total(4), 1900)        # 500 + 350×4
+        self.assertEqual(sunrise.tarif_total(3.6), 1750)      # 500 + 1260 = 1760 → arrondi 1750
 
     def test_request_has_a_negotiable_estimate(self):
         admin = self.login("0700000000", "admin-secret")
@@ -1228,7 +1228,7 @@ class TestSunrise(Base):
         self.call("put", "/api/driver/status", drv, json={"availability": "available"})
 
         t = self.call("get", "/api/tarif", client).get_json()["tarif"]
-        self.assertEqual((t["base"], t["per_km"], t["flat"], t["flat_below_km"]), (500, 250, 1000, 3))
+        self.assertEqual((t["base"], t["per_km"], t["flat"], t["flat_below_km"]), (500, 350, 1000, 3))
         self.assertEqual(self.call("get", "/api/tarif").status_code, 401)
 
         dest = {"dest_lat": korhogo[0] + 0.027, "dest_lng": korhogo[1]}       # ≈ 3 km à vol d'oiseau

@@ -839,7 +839,7 @@ function openTab(role, tab) {
 /* ---------- Portefeuille (solde Sunrise) ---------- */
 /* Tarif de Korhogo (mêmes valeurs que le serveur ; /api/tarif les remplace au chargement) :
    moins de 3 km = forfait ; sinon base + km × tarif. Pas de frais d'attente. Le prix reste discutable. */
-const TARIF = { base: 500, per_km: 250, flat: 1000, flat_below_km: 3, round: 25, route_factor: 1.3 };
+const TARIF = { base: 500, per_km: 350, flat: 1000, flat_below_km: 3, round: 25, route_factor: 1.3 };
 const tarifTotal = (km) => {
   const k = Math.max(0, km);
   const course = k < TARIF.flat_below_km ? TARIF.flat : TARIF.base + TARIF.per_km * k;
