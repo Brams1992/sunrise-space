@@ -344,6 +344,7 @@ function ringTone(on) {
 }
 
 function callCleanup(message) {
+  const failedRid = (message && /Pas de réponse|Connexion (perdue|impossible)/.test(message)) ? callState.lastRid : null;
   ringTone(false);
   clearInterval(callState.poll); clearInterval(callState.tick);
   callState.poll = callState.tick = null;
@@ -352,6 +353,7 @@ function callCleanup(message) {
   Object.assign(callState, { peer: null, id: null, pc: null, stream: null, stream0: null, after: 0, queue: [], outIce: [], muted: false, busy: false, since: 0 });
   const ui = $('#callui'); if (ui) ui.remove();
   if (message) toast(message);
+  if (failedRid) setTimeout(() => openQuick(failedRid, true), 400);
 }
 
 
@@ -470,6 +472,7 @@ function pollCall(caller) {
 
 async function startCall(target, who) {
   if (callState.id || callState.pc) return;
+  if (target.request_id) callState.lastRid = target.request_id;
   try {
     callUI('Appel en cours…', callBtn('call-end', 'end', '📞', 'Annuler'), who ? `Connexion avec ${who}…` : 'Connexion…');
     bindCallButtons();
@@ -522,6 +525,60 @@ function showIncoming(call) {
   }, 2000);
 }
 
+/* ---------- Messages : conversation libre + réponses rapides (aucun numéro échangé) ---------- */
+const chatState = { rid: null, timer: null, last: 0 };
+function closeChat() { clearInterval(chatState.timer); chatState.rid = null; }
+async function openQuick(rid, afterFail) {
+  if (!rid || $('#quickui')) return;
+  let list = [];
+  try { list = (await api('/api/quick-messages')).messages || []; } catch { return; }
+  chatState.rid = rid; chatState.last = 0;
+  const m = modal(`<div id="quickui" class="stack"><h2>💬 Messages</h2>
+    <p class="muted tiny">${afterFail ? "L'appel n'a pas abouti (réseau faible ?). " : ''}Écrivez avec vos mots. Les numéros de téléphone sont masqués automatiquement.</p>
+    <div id="chatlog" style="display:flex;flex-direction:column;gap:6px;max-height:36vh;overflow:auto"></div>
+    <div style="display:flex;gap:6px;overflow-x:auto;padding-bottom:4px">${list.map((x) => `<button type="button" class="btn btn-ghost btn-sm" data-qcode="${esc(x.code)}" style="white-space:nowrap">${esc(x.text)}</button>`).join('')}</div>
+    <div class="row"><input id="chatin" class="grow" maxlength="300" placeholder="Votre message…" autocomplete="off"><button class="btn" id="chatsend">Envoyer</button></div>
+    <button class="btn btn-ghost btn-sm btn-block" id="quick-close">Fermer</button></div>`);
+  const log = $('#chatlog');
+  const close = () => { closeChat(); m.close(); };
+  $('#quick-close').onclick = close;
+  $('.overlay', $('#modal-root')).addEventListener('click', (e) => { if (e.target.classList.contains('overlay')) closeChat(); });
+  const refresh = async () => {
+    if (chatState.rid !== rid || !$('#chatlog')) { closeChat(); return; }
+    try {
+      const { messages, closed } = await api(`/api/rides/${rid}/chat`);
+      if (closed) { closeChat(); $('#modal-root').innerHTML = ''; toast('Course terminée : la conversation est supprimée.'); return; }
+      const lastId = messages.length ? messages[messages.length - 1].id : 0;
+      if (lastId === chatState.last) return;
+      chatState.last = lastId;
+      log.innerHTML = messages.length ? messages.map((x) => `<div class="bubble ${x.mine ? 'me' : 'them'}">${esc(x.text)}<time>${esc(String(x.at || '').slice(11, 16))}</time></div>`).join('') : '<p class="tiny muted">Pas encore de message.</p>';
+      log.scrollTop = log.scrollHeight;
+    } catch { /* réseau faible : on réessaie */ }
+  };
+  const send = async (body, btn) => {
+    if (btn) btn.disabled = true;
+    try { await api(`/api/rides/${rid}/quick`, { method: 'POST', body }); chatState.last = 0; await refresh(); return true; }
+    catch (e) { toast(e.message || "Envoi impossible. Réessayez.", 'bad'); return false; }
+    finally { if (btn) btn.disabled = false; }
+  };
+  m.el.querySelectorAll('[data-qcode]').forEach((b) => { b.onclick = () => send({ code: b.dataset.qcode }, b); });
+  const submit = async () => { const i = $('#chatin'); const t = i.value.trim(); if (!t) return; if (await send({ text: t }, $('#chatsend'))) i.value = ''; };
+  $('#chatsend').onclick = submit;
+  $('#chatin').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+  await refresh();
+  chatState.timer = setInterval(refresh, 3000);
+}
+async function checkQuick() {
+  if (!state.user || !['client', 'driver'].includes(state.user.role) || document.hidden || chatState.rid) return;
+  try {
+    const { messages } = await api('/api/quick-messages/incoming');
+    if (!messages || !messages.length) return;
+    const modalFree = !$('#modal-root').innerHTML.trim() && !$('#callui');
+    if (modalFree) openQuick(messages[messages.length - 1].request_id);   // la conversation s'ouvre d'elle-même
+    else for (const x of messages) toast(`💬 ${x.name.split(' ')[0]} : ${x.text}`);
+  } catch { /* rien */ }
+}
+
 async function checkIncomingCall() {
   if (!state.user || !['client', 'driver'].includes(state.user.role) || callState.id || callState.pc || document.hidden) return;
   try {
@@ -546,13 +603,15 @@ function startPresence() {
 
 function startCallWatcher() {
   clearInterval(state.callTimer);
-  state.callTimer = setInterval(checkIncomingCall, 3000);
-  checkIncomingCall();
+  state.callTimer = setInterval(() => { checkIncomingCall(); checkQuick(); }, 3000);
+  checkIncomingCall(); checkQuick();
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkIncomingCall(); });
 document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-call]');
   if (b) { unlockAudio(); startCall({ request_id: Number(b.dataset.call) }); return; }
+  const q = e.target.closest('[data-quick]');
+  if (q) { openQuick(Number(q.dataset.quick)); return; }
   const u = e.target.closest('[data-callu]');
   if (u) { unlockAudio(); startCall({ user_id: Number(u.dataset.callu) }, u.dataset.name); }
 });
@@ -686,6 +745,7 @@ const NAV_ICONS = {
   drivers: svgI('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.4"/><path d="M3.3 10.6l6.4 1.2M20.7 10.6l-6.4 1.2M12 14.4V21"/>'),
   users: svgI('<circle cx="9" cy="8" r="3.4"/><path d="M2.8 20c0-3.4 2.8-5.4 6.2-5.4s6.2 2 6.2 5.4"/><circle cx="17" cy="9" r="2.6"/><path d="M17 14.6c2.6 0 4.2 1.6 4.2 4.4"/>'),
   reports: svgI('<path d="M5 21V4M5 4h12l-2 4 2 4H5"/>'),
+  chats: svgI('<path d="M4 5h16v11H9l-5 4z"/>'),
   map: svgI('<path d="M9 4L3 6v14l6-2 6 2 6-2V4l-6 2z"/><path d="M9 4v14M15 6v14"/>'),
   wallet: svgI('<rect x="3" y="6" width="18" height="13" rx="2.5"/><path d="M3 10h18"/><circle cx="16.5" cy="14.5" r="1.2"/>'),
   finance: svgI('<rect x="3" y="6" width="18" height="13" rx="2.5"/><path d="M3 10h18"/><circle cx="16.5" cy="14.5" r="1.2"/>'),
@@ -707,7 +767,7 @@ function render() {
   if (state.user.role === 'client') return renderShell('client', [['request', '🛵', 'Ma demande'], ['wallet', '💰', 'Solde'], ['inbox', '✉️', 'Messages'], ['account', '👤', 'Compte']]);
   if (state.user.role === 'driver') return renderShell('driver', [['home', '🏍️', 'Accueil'], ['history', '🧾', 'Historique'], ['wallet', '💰', 'Solde'], ['inbox', '✉️', 'Messages'], ['account', '👤', 'Compte']]);
   if (state.user.role === 'admin' && state.user.scope === 'validator') return renderShell('validator', [['drivers', '🏍️', 'Chauffeurs'], ['users', '👥', 'Inscrits'], ['account', '👤', 'Compte']]);
-  if (state.user.role === 'admin') return renderShell('admin', [['stats', '📊', 'Aperçu'], ['drivers', '🏍️', 'Chauffeurs'], ['users', '👥', 'Utilisateurs'], ['finance', '💰', 'Finances'], ['map', '🗺️', 'Carte'], ['reports', '⚑', 'Signalements'], ['inbox', '✉️', 'Messages']]);
+  if (state.user.role === 'admin') return renderShell('admin', [['stats', '📊', 'Aperçu'], ['drivers', '🏍️', 'Chauffeurs'], ['users', '👥', 'Utilisateurs'], ['finance', '💰', 'Finances'], ['map', '🗺️', 'Carte'], ['reports', '⚑', 'Signalements'], ['chats', '💬', 'Conversations'], ['inbox', '✉️', 'Messages']]);
 }
 
 function renderShell(role, tabs) {
@@ -830,7 +890,7 @@ function openTab(role, tab) {
   const views = {
     client: { request: clientRequest, wallet: walletView, inbox: userInbox, account: accountView },
     driver: { home: driverHome, history: driverHistory, wallet: walletView, inbox: userInbox, account: accountView },
-    admin: { stats: adminStats, drivers: adminDrivers, users: adminUsers, finance: adminFinance, map: adminMap, reports: adminReports, inbox: adminInbox },
+    admin: { stats: adminStats, drivers: adminDrivers, users: adminUsers, finance: adminFinance, map: adminMap, reports: adminReports, chats: adminChats, inbox: adminInbox },
     validator: { drivers: adminDrivers, users: validatorUsers, account: validatorAccount },
   };
   views[role][tab]();
@@ -1502,7 +1562,7 @@ async function clientRequest() {
   function driverBlock(d, rid) {
     return `<div class="card flat">
       <div class="row"><div class="avatar" aria-hidden="true">🏍️</div><div class="grow"><h3>${esc(d.name)}</h3><p class="muted">${esc(d.moto_model || veh(d.vehicle_type).label)} · ${esc(d.plate)}</p>${d.rating_avg != null ? `<p class="tiny muted">${starsText(d.rating_avg, d.rating_count)}</p>` : ''}</div></div>
-      <div class="row" style="margin-top:10px"><button class="btn btn-sm btn-block" data-call="${rid}">${ic('phone')} Appeler le chauffeur (Sunrise)</button></div>
+      <div class="row" style="margin-top:10px"><button class="btn btn-sm grow" data-call="${rid}">${ic('phone')} Appeler le chauffeur</button><button class="btn btn-ghost btn-sm grow" data-quick="${rid}">💬 Message</button></div>
       <p class="tiny muted">🔒 Les numéros de téléphone restent privés : l'appel passe par Sunrise.</p></div>`;
   }
 
@@ -2010,7 +2070,7 @@ async function driverHome() {
       html += `<section class="card job stack"><h2>🛵 Course en cours</h2>
         <dl class="kv"><dt>Client</dt><dd>${esc(job.client_name)}</dd><dt>Départ</dt><dd>${esc(job.pickup_text || 'Position GPS du client (voir la carte)')}</dd><dt>Destination</dt><dd>${esc(job.destination_text || '—')}</dd>
         ${job.est_price ? `<dt>Prix indicatif</dt><dd>≈ ${fcfa(job.est_price)} <span class="tiny muted">(discutable)</span></dd>` : ''}${job.note ? `<dt>Précision</dt><dd>${esc(job.note)}</dd>` : ''}${job.distance_km != null ? `<dt>Distance</dt><dd>${fmtDist(job.distance_km)}</dd>` : ''}</dl>
-        <button class="btn btn-sm btn-block" data-call="${job.id}">${ic('phone')} Appeler le client (Sunrise)</button>
+        <div class="row"><button class="btn btn-sm grow" data-call="${job.id}">${ic('phone')} Appeler le client</button><button class="btn btn-ghost btn-sm grow" data-quick="${job.id}">💬 Message</button></div>
         <p class="tiny muted">🔒 Le numéro du client reste privé : l'appel passe par Sunrise.</p>
         ${hasDest(job) ? `<div class="seg" id="phaseseg" role="group" aria-label="Étape de la course"><button type="button" data-ph="pickup" aria-pressed="true">① Rejoindre le client</button><button type="button" data-ph="dest" aria-pressed="false">② Aller à la destination</button></div>` : ''}
         <div id="jobwrap" class="mapwrap${jobFull ? ' full' : ''}">
@@ -2037,7 +2097,7 @@ async function driverHome() {
       if (queue.length) html += `<div class="section-head"><h2>⏳ Courses en attente (${queue.length})</h2></div><div class="list">` + queue.map((q, i) => `<article class="card item">
           <h3>${i + 1}. ${esc(q.client_name)}</h3>
           <dl class="kv"><dt>Départ</dt><dd>${esc(q.pickup_text || 'Position du client')}</dd><dt>Destination</dt><dd>${esc(q.destination_text || '—')}</dd></dl>
-          <div class="row"><button class="btn btn-sm grow" data-call="${q.id}">${ic('phone')} Appeler (Sunrise)</button><button class="btn btn-ghost btn-sm grow" data-act="release" data-id="${q.id}">Abandonner</button></div></article>`).join('') + '</div>';
+          <div class="row"><button class="btn btn-sm grow" data-call="${q.id}">${ic('phone')} Appeler</button><button class="btn btn-ghost btn-sm grow" data-quick="${q.id}">💬 Message</button><button class="btn btn-ghost btn-sm grow" data-act="release" data-id="${q.id}">Abandonner</button></div></article>`).join('') + '</div>';
       if (chain.can || requests.length) {
         html += `<div class="section-head"><h2>🙋 Demandes sur votre trajet</h2></div><p class="muted tiny">Clients à moins de ${chain.radius_km} km de la destination de votre client actuel. Vous pouvez en garder jusqu'à ${chain.max_queue} en attente.</p>`;
         html += requests.length ? '<div class="list">' + requests.map((r) => `<article class="card item">
@@ -2604,6 +2664,34 @@ async function adminReports() {
     } catch (err) { toast(err.message, 'bad'); }
   });
   await load();
+}
+
+/* ---------- Écran dédié : conversations client ↔ chauffeur (administrateur) ---------- */
+async function adminChats() {
+  $('#main').innerHTML = '<h2>Conversations</h2><p class="tiny muted">Les messages sont supprimés pour le client et le chauffeur à la fin de la course ; ils restent ici.</p><input id="cq" type="search" placeholder="Rechercher un nom ou un numéro…" aria-label="Rechercher"><div id="cl" class="list cols"></div>';
+  let all = [];
+  const st = { accepted: ['Course en cours', 'warn'], completed: ['Terminée', 'ok'], cancelled: ['Annulée', ''], expired: ['Expirée', ''], open: ['Ouverte', ''] };
+  const draw = () => {
+    const q = $('#cq').value.trim().toLowerCase().replace(/\s+/g, '');
+    const rows = all.filter((c) => !q || [c.client_name, c.driver_name, c.client_phone, c.driver_phone].some((v) => String(v || '').toLowerCase().replace(/\s+/g, '').includes(q)));
+    $('#cl').innerHTML = rows.length ? rows.map((c) => `<article class="card item"><h3>${esc(c.client_name)} ↔ ${esc(c.driver_name || 'chauffeur')} <span class="chip ${(st[c.status] || ['', ''])[1]}">${esc((st[c.status] || [c.status])[0])}</span></h3>
+      <dl class="kv"><dt>Client</dt><dd>${esc(fmtPhone(c.client_phone))}</dd><dt>Chauffeur</dt><dd>${esc(fmtPhone(c.driver_phone))}</dd><dt>Messages</dt><dd>${c.n} · dernier ${esc(fmtWhen(c.last_at))}</dd></dl>
+      <div class="actions"><button class="btn btn-sm" data-chat="${c.id}" data-t="${esc(c.client_name)} ↔ ${esc(c.driver_name || 'chauffeur')}">💬 Lire la conversation</button></div></article>`).join('')
+      : empty('💬', 'Aucune conversation', 'Les échanges client ↔ chauffeur apparaîtront ici.');
+  };
+  try { all = (await api('/api/admin/chats')).chats; } catch (e) { if (e.status !== 401) toast(e.message, 'bad'); }
+  draw();
+  $('#cq').oninput = draw;
+  $('#cl').addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-chat]'); if (!b) return;
+    try {
+      const { messages } = await api(`/api/admin/chats/${b.dataset.chat}`);
+      const m = modal(`<div class="stack"><h2>💬 ${b.dataset.t}</h2>
+        <div style="display:flex;flex-direction:column;gap:6px;max-height:55vh;overflow:auto">${messages.map((x) => `<div class="bubble ${x.role === 'driver' ? 'me' : 'them'}"><b class="tiny">${esc(x.name)} (${x.role === 'driver' ? 'chauffeur' : 'client'})</b><br>${esc(x.text)}<time>${esc(fmtWhen(x.at))}</time></div>`).join('')}</div>
+        <button class="btn btn-ghost btn-sm btn-block" id="chat-x">Fermer</button></div>`);
+      $('#chat-x').onclick = m.close;
+    } catch (err) { toast(err.message, 'bad'); }
+  });
 }
 
 /* ---------- Démarrage ---------- */

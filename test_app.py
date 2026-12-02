@@ -24,7 +24,7 @@ class Base(unittest.TestCase):
         """Base vierge avant chaque test (+ compte admin), pour des tests indépendants."""
         with sunrise.app.app_context():
             db = sunrise.get_db()
-            for table in ("call_signals", "calls", "safety_copies", "push_subscriptions", "announcement_reads", "announcements", "messages", "reports", "ride_requests", "password_resets", "tokens", "drivers", "users"):
+            for table in ("quick_messages", "call_signals", "calls", "safety_copies", "push_subscriptions", "announcement_reads", "announcements", "messages", "reports", "ride_requests", "password_resets", "tokens", "drivers", "users"):
                 db.execute(f"DELETE FROM {table}")
             db.execute("DELETE FROM sqlite_sequence")
             db.commit()
@@ -738,6 +738,47 @@ class TestSunrise(Base):
         self.call("post", f"/api/requests/{rid}/complete", drv)
         self.assertEqual(self.call("post", "/api/calls", client, json={"request_id": rid, "offer": "O4"}).status_code, 403)
         self.assertEqual(self.call("delete", f"/api/admin/users/{cid}", admin, json={"confirm": "SUPPRIMER"}).status_code, 200)
+
+    def test_quick_messages(self):
+        admin = self.login("0700000000", "admin-secret")
+        client, cid = self.register("client", "Awa Koné", "0707070707")
+        drv, did = self.register("driver", "Moussa Moto", "0501010101")
+        other, _ = self.register("client", "Autre", "0808080808")
+        self.call("post", f"/api/admin/drivers/{did}/approval", admin, json={"decision": "approved"})
+        self.call("post", "/api/driver/location", drv, json={"lat": NEAR[0], "lng": NEAR[1]})
+        self.call("put", "/api/driver/status", drv, json={"availability": "available"})
+        rid = self.call("post", "/api/requests", client, json={"lat": ABIDJAN[0], "lng": ABIDJAN[1]}).get_json()["request"]["id"]
+        # pas de message avant l'acceptation
+        self.assertEqual(self.call("post", f"/api/rides/{rid}/quick", client, json={"code": "waiting"}).status_code, 403)
+        self.call("post", f"/api/requests/{rid}/accept", drv)
+        self.assertEqual(self.call("post", f"/api/rides/{rid}/quick", other, json={"code": "waiting"}).status_code, 403)
+        self.assertEqual(self.call("post", f"/api/rides/{rid}/quick", drv, json={"code": "inconnu"}).status_code, 400)
+        self.assertEqual(self.call("post", f"/api/rides/{rid}/quick", drv, json={"code": "here"}).status_code, 200)
+        got = self.call("get", "/api/quick-messages/incoming", client).get_json()["messages"]
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["role"], "driver")
+        self.assertNotIn("0501010101", __import__("json").dumps(got))
+        self.assertEqual(self.call("get", "/api/quick-messages/incoming", client).get_json()["messages"], [])   # lu une seule fois
+        self.assertEqual(self.call("get", "/api/quick-messages/incoming", drv).get_json()["messages"], [])
+        self.assertEqual(len(self.call("get", "/api/quick-messages", client).get_json()["messages"]), 5)
+        # conversation libre, numéros masqués
+        r = self.call("post", f"/api/rides/{rid}/quick", client, json={"text": "Je suis devant la pharmacie, appelez le 07 07 07 07 07"})
+        self.assertEqual(r.status_code, 200)
+        chat = self.call("get", f"/api/rides/{rid}/chat", drv).get_json()["messages"]
+        self.assertEqual([x["mine"] for x in chat], [True, False])
+        self.assertIn("pharmacie", chat[-1]["text"])
+        self.assertNotIn("0707070707", chat[-1]["text"].replace(" ", ""))
+        self.assertEqual(self.call("get", f"/api/rides/{rid}/chat", other).status_code, 404)
+        self.assertEqual(self.call("get", "/api/quick-messages/incoming", drv).get_json()["messages"], [])  # déjà lu via le chat
+        # écran admin : visible ; fin de course : supprimée pour les deux, conservée pour l'admin
+        self.assertEqual(self.call("get", "/api/admin/chats", client).status_code, 403)
+        self.assertEqual(self.call("get", "/api/admin/chats", admin).get_json()["chats"][0]["n"], 2)
+        self.call("post", f"/api/requests/{rid}/complete", drv)
+        self.assertEqual(self.call("get", f"/api/rides/{rid}/chat", client).get_json(), {"messages": [], "closed": True})
+        self.assertEqual(self.call("post", f"/api/rides/{rid}/quick", client, json={"text": "salut"}).status_code, 403)
+        kept = self.call("get", f"/api/admin/chats/{rid}", admin).get_json()["messages"]
+        self.assertEqual(len(kept), 2)
+        self.assertIn("pharmacie", kept[-1]["text"])
 
     def test_admin_can_call_connected_users(self):
         admin = self.login("0700000000", "admin-secret")

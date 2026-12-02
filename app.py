@@ -239,6 +239,16 @@ CREATE TABLE IF NOT EXISTS messages(
   created_at TEXT NOT NULL,
   read_at TEXT
 );
+CREATE TABLE IF NOT EXISTS quick_messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id INTEGER NOT NULL REFERENCES ride_requests(id) ON DELETE CASCADE,
+  sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code TEXT NOT NULL,
+  text TEXT,
+  created_at TEXT NOT NULL,
+  seen_at TEXT
+);
 CREATE TABLE IF NOT EXISTS calls(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   request_id INTEGER REFERENCES ride_requests(id) ON DELETE CASCADE,
@@ -438,6 +448,7 @@ def init_db(create_admin=True):
         ensure_column(db, "users", "must_change_password", "INTEGER NOT NULL DEFAULT 0")
         ensure_column(db, "users", "staff_scope", "TEXT")
         ensure_column(db, "users", "last_seen_at", "TEXT")
+        ensure_column(db, "quick_messages", "text", "TEXT")
         ensure_column(db, "users", "balance", "INTEGER NOT NULL DEFAULT 0")
         ensure_column(db, "login_history", "ip", "TEXT")
         ensure_column(db, "login_history", "device", "TEXT")
@@ -2020,6 +2031,136 @@ def call_end(cid):
         if c["status"] == "ringing":
             fcm_stop(db, [c["callee_id"]], 0, tag="call")   # l'appelant a raccroché ou l'appel est refusé : la sonnerie s'arrête
     return jsonify({"ok": True})
+
+
+QUICK_MESSAGES = {
+    "driver": {
+        "arrive": "🏍️ J'arrive, j'ai du mal à vous appeler (réseau).",
+        "here": "📍 Je suis arrivé au point de départ.",
+        "where": "❓ Où êtes-vous exactement ? Mon appel ne passe pas.",
+        "late": "⏳ J'ai un petit retard, j'arrive dans quelques minutes.",
+        "callback": "📞 Merci de me rappeler depuis l'application.",
+    },
+    "client": {
+        "callback": "📞 Rappelez-moi depuis l'application s'il vous plaît.",
+        "waiting": "👋 Je vous attends au point de départ.",
+        "where": "❓ Où êtes-vous ? Mon appel ne passe pas.",
+        "wait": "⏳ Je suis en route, 2 minutes s'il vous plaît.",
+        "cancel": "❌ Je dois annuler la course, désolé.",
+    },
+}
+QUICK_MAX_PER_RIDE = 80
+CHAT_MAX_LEN = 300
+_PHONE_RE = re.compile(r"(?:\+?\d[\s.\-]?){8,}")
+
+
+def mask_numbers(text):
+    """Les numéros de téléphone restent privés : toute suite de 8 chiffres ou plus est masquée."""
+    return _PHONE_RE.sub("•••• ", text).strip()
+
+
+def quick_text(row, role):
+    return row["text"] or QUICK_MESSAGES.get(role, {}).get(row["code"]) or ""
+
+
+def ride_peer(db, rid, me):
+    r = db.execute("SELECT client_id, driver_id, status FROM ride_requests WHERE id=?", (rid,)).fetchone()
+    if not r or me not in (r["client_id"], r["driver_id"]):
+        return None, None
+    return (r["driver_id"] if me == r["client_id"] else r["client_id"]), r["status"]
+
+
+@app.get("/api/quick-messages")
+@auth_required("client", "driver")
+def quick_list():
+    return jsonify({"messages": [{"code": k, "text": v} for k, v in QUICK_MESSAGES[g.user["role"]].items()]})
+
+
+@app.post("/api/rides/<int:rid>/quick")
+@auth_required("client", "driver")
+def quick_send(rid):
+    data = body()
+    code = str(data.get("code", "")).strip()
+    free = mask_numbers(clean(data.get("text"), CHAT_MAX_LEN)) if data.get("text") else ""
+    if free:
+        code, text = "free", free
+    else:
+        text = QUICK_MESSAGES[g.user["role"]].get(code)
+        if not text:
+            return err("Message invalide.")
+    db = get_db()
+    me = g.user["id"]
+    peer, status = ride_peer(db, rid, me)
+    if not peer or status != "accepted":
+        return err("Les messages ne sont possibles que pendant une course acceptée.", 403)
+    n = db.execute("SELECT COUNT(*) AS n FROM quick_messages WHERE request_id=? AND sender_id=?", (rid, me)).fetchone()["n"]
+    if n >= QUICK_MAX_PER_RIDE:
+        return err("Trop de messages pour cette course.", 429)
+    db.execute("INSERT INTO quick_messages(request_id,sender_id,recipient_id,code,text,created_at) VALUES(?,?,?,?,?,?)",
+               (rid, me, peer, code, free or None, ts()))
+    db.commit()
+    notify_users(db, [peer], f"💬 {g.user['name'].split(' ')[0]}", text, tag=f"quick-{rid}", urgent=True)
+    return jsonify({"ok": True})
+
+
+@app.get("/api/rides/<int:rid>/chat")
+@auth_required("client", "driver")
+def ride_chat(rid):
+    """Conversation de la course (les deux sens) ; les messages reçus sont marqués comme lus."""
+    db = get_db()
+    me = g.user["id"]
+    peer, status = ride_peer(db, rid, me)
+    if not peer:
+        return err("Course introuvable.", 404)
+    if status != "accepted":   # course terminée / annulée : la conversation n'est plus visible pour le client ni le chauffeur (l'administrateur la garde)
+        return jsonify({"messages": [], "closed": True})
+    rows = db.execute("SELECT id, sender_id, code, text, created_at FROM quick_messages WHERE request_id=? ORDER BY id DESC LIMIT 100", (rid,)).fetchall()[::-1]
+    out = []
+    for x in rows:
+        mine = x["sender_id"] == me
+        role = g.user["role"] if mine else ("driver" if g.user["role"] == "client" else "client")
+        out.append({"id": x["id"], "mine": mine, "text": quick_text(x, role), "at": x["created_at"]})
+    db.execute("UPDATE quick_messages SET seen_at=? WHERE request_id=? AND recipient_id=? AND seen_at IS NULL", (ts(), rid, me))
+    db.commit()
+    return jsonify({"messages": out})
+
+
+@app.get("/api/quick-messages/incoming")
+@auth_required("client", "driver")
+def quick_incoming():
+    db = get_db()
+    me = g.user["id"]
+    rows = db.execute("SELECT q.id, q.request_id, q.code, q.text, u.name, u.role FROM quick_messages q JOIN users u ON u.id=q.sender_id "
+                      "JOIN ride_requests r ON r.id=q.request_id "
+                      "WHERE q.recipient_id=? AND q.seen_at IS NULL AND r.status='accepted' ORDER BY q.id LIMIT 10", (me,)).fetchall()
+    out = [{"id": x["id"], "request_id": x["request_id"], "name": x["name"], "role": x["role"], "text": quick_text(x, x["role"])}
+           for x in rows if quick_text(x, x["role"])]
+    if rows:
+        db.execute("UPDATE quick_messages SET seen_at=? WHERE recipient_id=? AND seen_at IS NULL", (ts(), me))
+        db.commit()
+    return jsonify({"messages": out})
+
+
+@app.get("/api/admin/chats")
+@auth_required("admin")
+def admin_chats():
+    """Toutes les conversations client ↔ chauffeur (conservées pour l'administrateur, même après la course)."""
+    rows = get_db().execute(
+        "SELECT r.id, r.status, r.created_at, c.name AS client_name, c.phone AS client_phone, d.name AS driver_name, d.phone AS driver_phone, "
+        "COUNT(q.id) AS n, MAX(q.created_at) AS last_at, MAX(q.id) AS last_id "
+        "FROM quick_messages q JOIN ride_requests r ON r.id=q.request_id JOIN users c ON c.id=r.client_id LEFT JOIN users d ON d.id=r.driver_id "
+        "GROUP BY r.id, r.status, r.created_at, c.name, c.phone, d.name, d.phone ORDER BY MAX(q.id) DESC LIMIT 300").fetchall()
+    return jsonify({"chats": [dict(x) for x in rows]})
+
+
+@app.get("/api/admin/chats/<int:rid>")
+@auth_required("admin")
+def admin_chat(rid):
+    rows = get_db().execute(
+        "SELECT q.id, q.code, q.text, q.created_at, q.seen_at, u.name, u.role FROM quick_messages q JOIN users u ON u.id=q.sender_id "
+        "WHERE q.request_id=? ORDER BY q.id", (rid,)).fetchall()
+    return jsonify({"messages": [{"id": x["id"], "name": x["name"], "role": x["role"], "at": x["created_at"], "seen": bool(x["seen_at"]),
+                                  "text": quick_text(x, x["role"])} for x in rows]})
 
 
 @app.get("/api/tarif")
