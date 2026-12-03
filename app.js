@@ -322,7 +322,7 @@ function callUI(status, buttons, sub) {
 /* Un seul élément audio, créé une fois : l'ancien était recréé à chaque écran et le son pouvait rester muet (lecture bloquée sans message) */
 function callAudioEl() {
   let a = $('#callaudio');
-  if (!a) { a = document.createElement('audio'); a.id = 'callaudio'; a.autoplay = true; a.setAttribute('playsinline', ''); a.style.display = 'none'; document.body.appendChild(a); }
+  if (!a) { a = document.createElement('audio'); a.id = 'callaudio'; a.autoplay = true; a.setAttribute('playsinline', ''); a.style.display = 'none'; document.body.appendChild(a); a.addEventListener('pause', () => { if (callState.pc && !callState.ended) setTimeout(tryPlay, 300); }); }
   return a;
 }
 function tryPlay() {
@@ -365,6 +365,28 @@ function setQuality(level, silent) {
   callState.quality = txt;
   const el = $('#callsub'); if (el) el.textContent = txt;
 }
+/* Gardien audio : le téléphone peut suspendre le son ou le micro après quelques minutes (écran qui s'éteint, autre appli, boost de volume suspendu).
+   Toutes les 2 s on relance la lecture, le moteur de volume et on garde l'écran allumé. */
+let callWake = null;
+async function callKeepAwake() {
+  try { if ('wakeLock' in navigator && !callWake) { callWake = await navigator.wakeLock.request('screen'); callWake.addEventListener('release', () => { callWake = null; }); } } catch { callWake = null; }
+}
+function callReleaseAwake() { try { if (callWake) callWake.release(); } catch { /* rien */ } callWake = null; }
+function audioRescue() {
+  if (!callState.pc) return;
+  const a = $('#callaudio');
+  if (a && a.srcObject && a.paused && !callState.soundBlocked) a.play().catch(() => {});
+  if (callState.actx && callState.actx.state !== 'running') { try { callState.actx.resume(); } catch { /* rien */ } }
+  if (callState.stream) callState.stream.getAudioTracks().forEach((t) => { if (t.readyState === 'live' && !callState.muted && !t.enabled) t.enabled = true; });
+  callKeepAwake();
+}
+function startAudioGuard(pc) {
+  clearInterval(callState.guard);
+  callKeepAwake();
+  callState.guard = setInterval(() => { if (callState.pc !== pc) { clearInterval(callState.guard); return; } audioRescue(); }, 2000);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && callState.pc) { audioRescue(); tryPlay(); } });
+
 function monitorQuality(pc) {
   clearInterval(callState.qTimer);
   let prev = null, silent = 0;
@@ -417,7 +439,7 @@ function ringTone(on) {
 function callCleanup(message) {
   const failedRid = (message && /Pas de réponse|Connexion (perdue|impossible)/.test(message)) ? callState.lastRid : null;
   ringTone(false);
-  clearInterval(callState.poll); clearInterval(callState.tick); clearInterval(callState.qTimer);
+  clearInterval(callState.poll); clearInterval(callState.tick); clearInterval(callState.qTimer); clearInterval(callState.guard); callReleaseAwake();
   callState.poll = callState.tick = callState.qTimer = null;
   teardownBoost();
   { const au = $('#callaudio'); if (au) { au.pause(); au.srcObject = null; } }
@@ -468,11 +490,10 @@ async function callPrepare() {
   };
   pc.onconnectionstatechange = () => {
     if (callState.pc !== pc) return;
-    if (pc.connectionState === 'connected') { clearTimeout(callState.dropT); callConnected(); tuneVoice(pc); monitorQuality(pc); tryPlay(); }
+    if (pc.connectionState === 'connected') { clearTimeout(callState.dropT); callConnected(); tuneVoice(pc); monitorQuality(pc); tryPlay(); startAudioGuard(pc); }
     if (pc.connectionState === 'disconnected') {   // coupure brève : on laisse 8 s pour revenir, en relançant la recherche de chemin
-      try { pc.restartIce && pc.restartIce(); } catch { /* rien */ }
-      clearTimeout(callState.dropT);
-      callState.dropT = setTimeout(() => { if (callState.pc === pc && pc.connectionState !== 'connected') hangUp('Connexion perdue. Vérifiez votre réseau et réessayez.'); }, 8000);
+      clearTimeout(callState.dropT);   // ICE se rétablit seul quand le réseau revient : on laisse 20 s
+      callState.dropT = setTimeout(() => { if (callState.pc === pc && pc.connectionState !== 'connected') hangUp('Connexion perdue. Vérifiez votre réseau et réessayez.'); }, 20000);
     }
     if (pc.connectionState === 'failed') hangUp('Connexion impossible. Vérifiez votre réseau et réessayez.');
   };
