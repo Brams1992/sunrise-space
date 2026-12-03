@@ -1842,8 +1842,49 @@ CALL_RING_SECONDS = 45
 CALL_MAX_SIGNALS = 300
 
 
+_CF_TURN = {"until": 0, "servers": []}
+_CF_TURN_LOCK = threading.Lock()
+
+
+def cloudflare_turn_servers():
+    """Identifiants TURN temporaires Cloudflare (variables CF_TURN_KEY_ID et CF_TURN_API_TOKEN). Renvoie [] si non configuré ou en cas d'erreur."""
+    key_id = os.environ.get("CF_TURN_KEY_ID", "").strip()
+    token = os.environ.get("CF_TURN_API_TOKEN", "").strip()
+    if not key_id or not token:
+        return []
+    now = time.time()
+    with _CF_TURN_LOCK:
+        if _CF_TURN["servers"] and now < _CF_TURN["until"]:
+            return _CF_TURN["servers"]
+        ttl = 6 * 3600   # plus long qu'un appel ; on renouvelle bien avant l'expiration
+        req = urllib.request.Request(
+            f"https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers",
+            data=json.dumps({"ttl": ttl}).encode(), method="POST",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode())
+            raw = data.get("iceServers", [])
+            raw = raw if isinstance(raw, list) else [raw]
+            out = []
+            for srv in raw:
+                if not isinstance(srv, dict):
+                    continue
+                urls = srv.get("urls", [])
+                urls = [urls] if isinstance(urls, str) else list(urls)
+                urls = [u for u in urls if not u.endswith(":53") and ":53?" not in u]   # le port 53 est bloqué par les navigateurs
+                if urls:
+                    out.append({**srv, "urls": urls})
+            if out:
+                _CF_TURN.update({"servers": out, "until": now + ttl / 2})
+            return out
+        except Exception as exc:   # réseau, clé invalide… : on continue avec le STUN seul plutôt que de bloquer les appels
+            app.logger.warning("Cloudflare TURN indisponible : %s", exc)
+            return _CF_TURN["servers"] if now < _CF_TURN["until"] + ttl / 2 else []
+
+
 def ice_servers():
-    servers = [{"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}]
+    servers = [{"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}] + cloudflare_turn_servers()
     raw = os.environ.get("CALL_ICE_SERVERS", "").strip()
     if raw:
         try:

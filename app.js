@@ -309,16 +309,87 @@ function ratingHTML(r) {
 }
 
 /* ---------- Appels Sunrise : voix par internet, numéros jamais affichés ---------- */
-const callState = { peer: null, id: null, pc: null, stream: null, poll: null, after: 0, ringTimer: null, tick: null, since: 0, muted: false, queue: [], outIce: [], busy: false, ended: false };
+const callState = { peer: null, id: null, pc: null, stream: null, poll: null, after: 0, ringTimer: null, tick: null, since: 0, muted: false, queue: [], outIce: [], busy: false, ended: false, boost: 0, soundBlocked: false, qTimer: null, actx: null };
 const callSupported = () => !!(window.RTCPeerConnection && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
 
 function callUI(status, buttons, sub) {
   let ui = $('#callui');
   if (!ui) { ui = document.createElement('div'); ui.id = 'callui'; ui.className = 'callui'; document.body.appendChild(ui); }
   ui.innerHTML = `<div class="callbox"><img src="/icon-192.png" alt="" width="84" height="84" class="callicon">
-    ${callState.peer ? `<p class="callrole">${callState.peer.role === 'driver' ? '🏍️ Chauffeur' : '👤 Client'}</p><h1>${esc(callState.peer.name)}</h1>` : '<h1>Sunrise</h1>'}<p class="callstat" id="callstat">${esc(status)}</p><p class="tiny callsub">${esc(sub || 'Appel gratuit par internet')}</p>
-    <div class="callbtns">${buttons}</div></div><audio id="callaudio" autoplay playsinline></audio>`;
-  const a = $('#callaudio'); if (a && callState.stream0) { a.srcObject = callState.stream0; a.play().catch(() => {}); }
+    ${callState.peer ? `<p class="callrole">${callState.peer.role === 'driver' ? '🏍️ Chauffeur' : '👤 Client'}</p><h1>${esc(callState.peer.name)}</h1>` : '<h1>Sunrise</h1>'}<p class="callstat" id="callstat">${esc(status)}</p><p class="tiny callsub" id="callsub">${esc(sub || 'Appel gratuit par internet')}</p>
+    <div class="callbtns">${buttons}</div></div>`;
+}
+/* Un seul élément audio, créé une fois : l'ancien était recréé à chaque écran et le son pouvait rester muet (lecture bloquée sans message) */
+function callAudioEl() {
+  let a = $('#callaudio');
+  if (!a) { a = document.createElement('audio'); a.id = 'callaudio'; a.autoplay = true; a.setAttribute('playsinline', ''); a.style.display = 'none'; document.body.appendChild(a); }
+  return a;
+}
+function tryPlay() {
+  const a = callAudioEl();
+  if (!a.srcObject) return;
+  a.play().then(() => { if (callState.soundBlocked) { callState.soundBlocked = false; renderActiveCall(); } })
+    .catch(() => { if (!callState.soundBlocked) { callState.soundBlocked = true; renderActiveCall(); } });
+}
+
+/* Volume renforcé (moto, bruit) : gain + limiteur pour éviter la saturation */
+const BOOST = [1, 2.2, 3.5], BOOST_LABEL = ['Volume normal', 'Volume fort', 'Volume max'], BOOST_ICON = ['🔈', '🔊', '📢'];
+function teardownBoost() {
+  try { if (callState.actx) callState.actx.close(); } catch { /* rien */ }
+  callState.actx = callState.gain = callState.src = null;
+  const a = $('#callaudio'); if (a) a.muted = false;
+}
+function applyBoost(level) {
+  const a = callAudioEl();
+  if (level === 0 || !callState.stream0) { teardownBoost(); return; }
+  try {
+    if (!callState.actx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AC();
+      const src = ctx.createMediaStreamSource(callState.stream0), gain = ctx.createGain(), lim = ctx.createDynamicsCompressor();
+      src.connect(gain); gain.connect(lim); lim.connect(ctx.destination);
+      callState.actx = ctx; callState.src = src; callState.gain = gain;
+    }
+    callState.actx.resume();
+    callState.gain.gain.value = BOOST[level];
+    a.muted = true;   // le son passe alors par le gain (l'élément reste attaché au flux, requis par Chrome)
+    setTimeout(() => {
+      if (callState.actx && callState.actx.state !== 'running') { teardownBoost(); callState.boost = 0; renderActiveCall(); toast('Volume renforcé indisponible sur cet appareil.', 'bad'); }
+    }, 700);
+  } catch { teardownBoost(); callState.boost = 0; toast('Volume renforcé indisponible sur cet appareil.', 'bad'); }
+}
+
+/* Qualité du réseau pendant l'appel : l'utilisateur voit pourquoi il entend mal */
+function setQuality(level, silent) {
+  const txt = silent ? '⚠️ Plus de son reçu : le réseau est peut-être coupé' : ['📶 Connexion bonne', '📶 Connexion moyenne', "⚠️ Réseau faible : parlez lentement, rapprochez-vous d'une zone couverte"][level];
+  callState.quality = txt;
+  const el = $('#callsub'); if (el) el.textContent = txt;
+}
+function monitorQuality(pc) {
+  clearInterval(callState.qTimer);
+  let prev = null, silent = 0;
+  callState.qTimer = setInterval(async () => {
+    if (callState.pc !== pc) return;
+    try {
+      const rep = await pc.getStats(); let inb = null, rtt = null;
+      rep.forEach((r) => {
+        if (r.type === 'inbound-rtp' && (r.kind || r.mediaType) === 'audio') inb = r;
+        if (r.type === 'candidate-pair' && (r.nominated || r.selected) && r.currentRoundTripTime != null) rtt = r.currentRoundTripTime;
+      });
+      if (!inb) return;
+      const cur = { lost: inb.packetsLost || 0, recv: inb.packetsReceived || 0 };
+      if (prev) {
+        const dl = Math.max(0, cur.lost - prev.lost), dr = cur.recv - prev.recv, tot = dl + dr;
+        silent = dr <= 0 ? silent + 1 : 0;
+        const loss = tot > 0 ? dl / tot : 0, jit = inb.jitter || 0;
+        let level = 0;
+        if (loss > 0.08 || (rtt != null && rtt > 0.8) || jit > 0.08 || silent >= 2) level = 2;
+        else if (loss > 0.03 || (rtt != null && rtt > 0.4) || jit > 0.04) level = 1;
+        setQuality(level, silent >= 2);
+      }
+      prev = cur;
+    } catch { /* getStats non supporté : sans gravité */ }
+  }, 2500);
 }
 const callBtn = (id, cls, icon, label) => `<button class="callbtn ${cls}" id="${id}"><span>${icon}</span>${esc(label)}</button>`;
 
@@ -346,23 +417,25 @@ function ringTone(on) {
 function callCleanup(message) {
   const failedRid = (message && /Pas de réponse|Connexion (perdue|impossible)/.test(message)) ? callState.lastRid : null;
   ringTone(false);
-  clearInterval(callState.poll); clearInterval(callState.tick);
-  callState.poll = callState.tick = null;
+  clearInterval(callState.poll); clearInterval(callState.tick); clearInterval(callState.qTimer);
+  callState.poll = callState.tick = callState.qTimer = null;
+  teardownBoost();
+  { const au = $('#callaudio'); if (au) { au.pause(); au.srcObject = null; } }
   if (callState.pc) { try { callState.pc.close(); } catch { /* rien */ } }
   if (callState.stream) callState.stream.getTracks().forEach((t) => t.stop());
-  Object.assign(callState, { peer: null, id: null, pc: null, stream: null, stream0: null, after: 0, queue: [], outIce: [], muted: false, busy: false, since: 0 });
+  Object.assign(callState, { peer: null, id: null, pc: null, stream: null, stream0: null, after: 0, queue: [], outIce: [], muted: false, busy: false, since: 0, boost: 0, soundBlocked: false, quality: '' });
   const ui = $('#callui'); if (ui) ui.remove();
   if (message) toast(message);
   if (failedRid) setTimeout(() => openQuick(failedRid, true), 400);
 }
 
 
-/* Voix : Opus mono 24 kbit/s avec correction d'erreurs (FEC) = bien plus stable sur les réseaux mobiles faibles */
+/* Voix : Opus mono 24 kbit/s avec correction d'erreurs (FEC), sans DTX (le DTX coupait le début des mots dans le bruit) = bien plus stable sur les réseaux mobiles faibles */
 function voiceSdp(sdp) {
   return sdp.replace(/a=fmtp:(\d+) ([^\r\n]*)/g, (m, pt, params) => {
     if (!/minptime/.test(params) && !/useinbandfec/.test(params)) return m;
     const keep = params.split(';').filter((p) => !/^(useinbandfec|usedtx|stereo|sprop-stereo|maxaveragebitrate|maxplaybackrate)=/.test(p.trim()));
-    return `a=fmtp:${pt} ${keep.concat(['useinbandfec=1', 'usedtx=1', 'stereo=0', 'sprop-stereo=0', 'maxaveragebitrate=24000', 'maxplaybackrate=16000']).join(';')}`;
+    return `a=fmtp:${pt} ${keep.concat(['useinbandfec=1', 'usedtx=0', 'stereo=0', 'sprop-stereo=0', 'maxaveragebitrate=24000', 'maxplaybackrate=16000']).join(';')}`;
   });
 }
 async function tuneVoice(pc) {
@@ -386,7 +459,7 @@ async function callPrepare() {
   const pc = new RTCPeerConnection({ iceServers: servers });
   stream.getTracks().forEach((t) => pc.addTrack(t, stream));
   callState.stream = stream; callState.pc = pc;
-  pc.ontrack = (e) => { callState.stream0 = e.streams[0]; const a = $('#callaudio'); if (a) { a.srcObject = e.streams[0]; a.play().catch(() => {}); } };
+  pc.ontrack = (e) => { callState.stream0 = e.streams[0]; const a = callAudioEl(); a.srcObject = e.streams[0]; tryPlay(); };
   pc.onicecandidate = (e) => {
     if (!e.candidate) return;
     const payload = JSON.stringify(e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
@@ -395,7 +468,7 @@ async function callPrepare() {
   };
   pc.onconnectionstatechange = () => {
     if (callState.pc !== pc) return;
-    if (pc.connectionState === 'connected') { clearTimeout(callState.dropT); callConnected(); tuneVoice(pc); }
+    if (pc.connectionState === 'connected') { clearTimeout(callState.dropT); callConnected(); tuneVoice(pc); monitorQuality(pc); tryPlay(); }
     if (pc.connectionState === 'disconnected') {   // coupure brève : on laisse 8 s pour revenir, en relançant la recherche de chemin
       try { pc.restartIce && pc.restartIce(); } catch { /* rien */ }
       clearTimeout(callState.dropT);
@@ -410,15 +483,31 @@ function callConnected() {
   if (callState.since) return;
   ringTone(false);
   callState.since = Date.now();
-  callUI('En communication · 00:00', callBtn('call-mute', 'mute', '🎙️', 'Couper le micro') + callBtn('call-end', 'end', '📞', 'Raccrocher'));
-  bindCallButtons();
+  renderActiveCall();
   callState.tick = setInterval(() => {
     const sec = Math.floor((Date.now() - callState.since) / 1000);
     const el = $('#callstat'); if (el) el.textContent = `En communication · ${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
   }, 1000);
 }
 
+function callStatusText() {
+  const sec = Math.floor((Date.now() - callState.since) / 1000);
+  return `En communication · ${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+}
+function renderActiveCall() {
+  if (!callState.since) return;
+  const b = callState.boost;
+  callUI(callStatusText(),
+    (callState.soundBlocked ? callBtn('call-sound', 'yes', '🔈', 'Activer le son') : '')
+    + callBtn('call-vol', b ? 'on' : '', BOOST_ICON[b], BOOST_LABEL[b])
+    + callBtn('call-mute', callState.muted ? 'on' : 'mute', callState.muted ? '🔇' : '🎙️', callState.muted ? 'Micro coupé' : 'Couper le micro')
+    + callBtn('call-end', 'end', '📞', 'Raccrocher'), callState.quality);
+  bindCallButtons();
+}
 function bindCallButtons() {
+  const snd = $('#call-sound'); if (snd) snd.onclick = () => tryPlay();
+  const vol = $('#call-vol');
+  if (vol) vol.onclick = () => { callState.boost = (callState.boost + 1) % BOOST.length; applyBoost(callState.boost); renderActiveCall(); };
   const end = $('#call-end'); if (end) end.onclick = () => hangUp();
   const mute = $('#call-mute');
   if (mute) mute.onclick = () => {
