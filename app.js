@@ -380,10 +380,38 @@ function audioRescue() {
   if (callState.stream) callState.stream.getAudioTracks().forEach((t) => { if (t.readyState === 'live' && !callState.muted && !t.enabled) t.enabled = true; });
   callKeepAwake();
 }
+/* iPhone : le micro peut se couper en silence après quelques minutes (la piste devient « muette » ou « terminée »).
+   Si plus aucun son ne part (octets envoyés qui n'augmentent plus), on rouvre le micro et on remplace la piste de l'appel. */
+async function micRevive(pc) {
+  if (callState.reviving || callState.muted) return;
+  callState.reviving = true;
+  try {
+    const ns = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }, video: false });
+    const nt = ns.getAudioTracks()[0];
+    const snd = pc.getSenders().find((x) => x.track && x.track.kind === 'audio') || pc.getSenders().find((x) => !x.track);
+    if (snd && nt) {
+      await snd.replaceTrack(nt);
+      if (callState.stream) callState.stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* rien */ } });
+      callState.stream = ns;
+    } else { ns.getTracks().forEach((t) => t.stop()); }
+  } catch { /* micro indisponible : on réessaiera */ } finally { callState.reviving = false; }
+}
+async function checkMicSending(pc) {
+  try {
+    const t = callState.stream && callState.stream.getAudioTracks()[0];
+    const dead = !t || t.readyState === 'ended';
+    let sent = null;
+    (await pc.getStats()).forEach((r) => { if (r.type === 'outbound-rtp' && (r.kind || r.mediaType) === 'audio') sent = r.bytesSent; });
+    const stuck = sent != null && callState.lastSent != null && sent <= callState.lastSent;
+    callState.lastSent = sent;
+    callState.stuckN = stuck ? (callState.stuckN || 0) + 1 : 0;
+    if (!callState.muted && (dead || (t && t.muted) || callState.stuckN >= 3)) { callState.stuckN = 0; await micRevive(pc); }
+  } catch { /* getStats non supporté */ }
+}
 function startAudioGuard(pc) {
   clearInterval(callState.guard);
   callKeepAwake();
-  callState.guard = setInterval(() => { if (callState.pc !== pc) { clearInterval(callState.guard); return; } audioRescue(); }, 2000);
+  callState.guard = setInterval(() => { if (callState.pc !== pc) { clearInterval(callState.guard); return; } audioRescue(); checkMicSending(pc); }, 2000);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && callState.pc) { audioRescue(); tryPlay(); } });
 
@@ -445,7 +473,7 @@ function callCleanup(message) {
   { const au = $('#callaudio'); if (au) { au.pause(); au.srcObject = null; } }
   if (callState.pc) { try { callState.pc.close(); } catch { /* rien */ } }
   if (callState.stream) callState.stream.getTracks().forEach((t) => t.stop());
-  Object.assign(callState, { peer: null, id: null, pc: null, stream: null, stream0: null, after: 0, queue: [], outIce: [], muted: false, busy: false, since: 0, boost: 0, soundBlocked: false, quality: '' });
+  Object.assign(callState, { lastSent: null, stuckN: 0, reviving: false, peer: null, id: null, pc: null, stream: null, stream0: null, after: 0, queue: [], outIce: [], muted: false, busy: false, since: 0, boost: 0, soundBlocked: false, quality: '' });
   const ui = $('#callui'); if (ui) ui.remove();
   if (message) toast(message);
   if (failedRid) setTimeout(() => openQuick(failedRid, true), 400);
