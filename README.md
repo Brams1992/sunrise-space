@@ -84,7 +84,7 @@ Irréversible : faites une sauvegarde avant si besoin. Pour seulement bloquer qu
 ## Notifications push (application fermée)
 
 Un navigateur ne peut pas suivre le GPS quand l'application est fermée (limite d'iOS), mais il peut recevoir des notifications :
-- chauffeur « disponible » : alerte pour chaque nouvelle demande à moins de 15 km de sa dernière position connue (moins de 12 h), du bon type de véhicule ;
+- chauffeur « disponible » : alerte pour chaque nouvelle demande à moins de 15 km de sa dernière position connue (moins de 6 h), du bon type de véhicule ;
 - client : alerte quand un chauffeur accepte, ou abandonne ;
 - chauffeur : alerte si le client annule ;
 - chauffeur en course dont la position n'est plus à jour (2 min) : rappel « Ouvrez Sunrise Space pour partager votre position » (au plus un toutes les 4 min, déclenché tant que l'application du client est ouverte).
@@ -95,7 +95,8 @@ Dépendance ajoutée : `cryptography` (requirements.txt).
 
 ## Phase test : améliorations
 
-- **Chauffeurs fantômes** : un chauffeur « Disponible » sans position depuis 2 h repasse automatiquement « Indisponible » et reçoit une notification.
+- **Rappel de position** : un chauffeur « Disponible » sans position depuis 6 h (fin des sonneries) reçoit une notification (une seule par période) lui demandant d'ouvrir l'application pour actualiser sa position, sans quoi il passera indisponible à 8 h.
+- **Chauffeurs fantômes** : un chauffeur « Disponible » sans position depuis 8 h repasse automatiquement « Indisponible » et reçoit une notification.
 - **Notes** : après une course terminée, le client note le chauffeur de 1 à 5 étoiles (une seule fois). La note moyenne et le nombre de courses apparaissent chez le chauffeur, chez le client pendant la course, et en moyenne dans l'aperçu admin.
 - **Réseau faible** : un bandeau rouge « Connexion perdue » s'affiche et disparaît à la reconnexion.
 - Aperçu admin : courses sur 7 jours et note moyenne.

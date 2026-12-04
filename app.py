@@ -36,8 +36,9 @@ else:
     import sqlite3
 
 # --- Réglages -----------------------------------------------------------------
-PUSH_DRIVER_MAX_AGE_H = 2      # on prévient un chauffeur « disponible » même app fermée, si sa dernière position a moins de 2 h
-GHOST_AFTER_H = 12            # « Disponible » sans position depuis 12 h : repassé automatiquement en indisponible
+PUSH_DRIVER_MAX_AGE_H = 6      # on prévient (et on fait sonner) un chauffeur « disponible » même app fermée, si sa dernière position a moins de 6 h
+STALE_REMINDER_H = 6           # au moment où les sonneries s'arrêtent : un rappel lui demande de rouvrir l'application (avant le passage indisponible)
+GHOST_AFTER_H = 8             # « Disponible » sans position depuis 8 h : repassé automatiquement en indisponible
 MAX_TRIP_KM = 300               # destination à plus de 300 km du départ : refusée
 DRIVER_AWAY_MIN = 120          # un chauffeur « Disponible » qui quitte l'application reste « en ligne » 2 h dans l'espace admin
 ONLINE_WINDOW_MIN = 3          # « en ligne » = application ouverte à l'écran dans les 3 dernières minutes
@@ -448,6 +449,7 @@ def init_db(create_admin=True):
         ensure_column(db, "users", "must_change_password", "INTEGER NOT NULL DEFAULT 0")
         ensure_column(db, "users", "staff_scope", "TEXT")
         ensure_column(db, "users", "last_seen_at", "TEXT")
+        ensure_column(db, "drivers", "stale_nudged_at", "TEXT")
         ensure_column(db, "quick_messages", "text", "TEXT")
         ensure_column(db, "users", "balance", "INTEGER NOT NULL DEFAULT 0")
         ensure_column(db, "login_history", "ip", "TEXT")
@@ -720,15 +722,30 @@ def sweep_ghost_drivers(db):
     db.execute("UPDATE message_files SET data=NULL, state='expired' WHERE state='pending' AND created_at<?",
                (ts(now() - timedelta(days=FILE_KEEP_DAYS)),))
     db.commit()
-    limit = ts(now() - timedelta(hours=GHOST_AFTER_H))
-    rows = db.execute("SELECT user_id FROM drivers WHERE availability='available' AND (location_at IS NULL OR location_at<?)", (limit,)).fetchall()
+    # Rappel unique : « Disponible » mais sans position depuis STALE_REMINDER_H : il doit rouvrir l'application avant de passer indisponible
+    stale_limit = ts(now() - timedelta(hours=STALE_REMINDER_H))
+    ghost_limit = ts(now() - timedelta(hours=GHOST_AFTER_H))
+    stale = db.execute(
+        "SELECT user_id FROM drivers WHERE availability='available' AND location_at IS NOT NULL "
+        "AND location_at<? AND location_at>=? AND (stale_nudged_at IS NULL OR stale_nudged_at<location_at)",
+        (stale_limit, ghost_limit)).fetchall()
+    if stale:
+        stale_ids = [r["user_id"] for r in stale]
+        marks = ",".join("?" * len(stale_ids))
+        db.execute(f"UPDATE drivers SET stale_nudged_at=? WHERE user_id IN ({marks})", [ts(now())] + stale_ids)
+        db.commit()
+        notify_users(db, stale_ids, "📍 Actualisez votre position",
+                     f"Votre position date de plus de {STALE_REMINDER_H} h. Ouvrez Sunrise Space pour l'actualiser, "
+                     f"sinon vous passerez indisponible dans {max(GHOST_AFTER_H - STALE_REMINDER_H, 0)} h.",
+                     tag="stale-pos")
+    rows = db.execute("SELECT user_id FROM drivers WHERE availability='available' AND (location_at IS NULL OR location_at<?)", (ghost_limit,)).fetchall()
     if not rows:
         return
     ids = [r["user_id"] for r in rows]
     for uid in ids:
         db.execute("UPDATE drivers SET availability='unavailable' WHERE user_id=? AND availability='available'", (uid,))
     db.commit()
-    notify_users(db, ids, "Vous êtes passé indisponible", "Sans position depuis 12 h. Rouvrez Sunrise Space et repassez « Disponible » pour recevoir des demandes.", tag="ghost")
+    notify_users(db, ids, "Vous êtes passé indisponible", f"Sans position depuis {GHOST_AFTER_H} h. Rouvrez Sunrise Space et repassez « Disponible » pour recevoir des demandes.", tag="ghost")
 
 
 def driver_profile(db, user_id):
