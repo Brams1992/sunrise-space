@@ -36,9 +36,8 @@ else:
     import sqlite3
 
 # --- Réglages -----------------------------------------------------------------
-PUSH_DRIVER_MAX_AGE_H = 6      # on prévient (et on fait sonner) un chauffeur « disponible » même app fermée, si sa dernière position a moins de 6 h
-STALE_REMINDER_H = 6           # au moment où les sonneries s'arrêtent : un rappel lui demande de rouvrir l'application (avant le passage indisponible)
-GHOST_AFTER_H = 8             # « Disponible » sans position depuis 8 h : repassé automatiquement en indisponible
+# Un chauffeur « Disponible » le reste 24 h/24, même application fermée, tant que sa connexion est active
+# (il ne s'est pas déconnecté) et qu'il n'a pas coupé lui-même l'interrupteur : plus de limite d'ancienneté de la position.
 MAX_TRIP_KM = 300               # destination à plus de 300 km du départ : refusée
 DRIVER_AWAY_MIN = 120          # un chauffeur « Disponible » qui quitte l'application reste « en ligne » 2 h dans l'espace admin
 ONLINE_WINDOW_MIN = 3          # « en ligne » = application ouverte à l'écran dans les 3 dernières minutes
@@ -50,7 +49,8 @@ FILE_MAX_BYTES = 12 * 1024 * 1024   # taille maximale d'un fichier envoyé par l
 FILE_KEEP_DAYS = 7                  # un fichier non téléchargé est effacé du serveur après 7 jours
 LOCATION_TTL_MIN = 10        # un chauffeur sans position récente n'apparaît plus
 REQUEST_TTL_MIN = 30         # une demande non prise expire après 30 min
-TOKEN_TTL_DAYS = 7
+TOKEN_TTL_DAYS = 36500        # la session ne s'expire jamais (≈ 100 ans) : on ne se déconnecte qu'avec le bouton « Déconnexion »
+TOKENS_MAX_PER_USER = 10      # appareils connectés en même temps : au-delà, les plus anciens sont déconnectés
 VEHICLE_TYPES = {"moto": "Moto-taxi", "voiture": "Taxi (voiture)", "tricycle": "Tricycle"}
 NEARBY_RADIUS_KM = 15.0      # rayon par défaut de recherche
 
@@ -626,6 +626,9 @@ def issue_token(db, user_id):
         (hash_token(token), user_id, ts(), ts(now() + timedelta(days=TOKEN_TTL_DAYS))),
     )
     db.execute("DELETE FROM tokens WHERE expires_at < ?", (ts(),))
+    db.execute("DELETE FROM tokens WHERE user_id=? AND token_hash NOT IN "
+               "(SELECT token_hash FROM tokens WHERE user_id=? ORDER BY created_at DESC LIMIT ?)",
+               (user_id, user_id, TOKENS_MAX_PER_USER))
     db.commit()
     return token
 
@@ -715,37 +718,25 @@ _last_sweep = [0.0]
 
 
 def sweep_ghost_drivers(db):
-    """Un chauffeur « Disponible » dont l'application est fermée depuis longtemps ne doit pas le rester."""
+    """Nettoyage périodique (une fois par minute au plus).
+    Un chauffeur « Disponible » le reste même application fermée. Il ne repasse « Indisponible » que si sa connexion
+    n'existe plus (session expirée ou supprimée) : il ne peut alors plus être joint par l'application."""
     if time.time() - _last_sweep[0] < 60:
         return
     _last_sweep[0] = time.time()
     db.execute("UPDATE message_files SET data=NULL, state='expired' WHERE state='pending' AND created_at<?",
                (ts(now() - timedelta(days=FILE_KEEP_DAYS)),))
     db.commit()
-    # Rappel unique : « Disponible » mais sans position depuis STALE_REMINDER_H : il doit rouvrir l'application avant de passer indisponible
-    stale_limit = ts(now() - timedelta(hours=STALE_REMINDER_H))
-    ghost_limit = ts(now() - timedelta(hours=GHOST_AFTER_H))
-    stale = db.execute(
-        "SELECT user_id FROM drivers WHERE availability='available' AND location_at IS NOT NULL "
-        "AND location_at<? AND location_at>=? AND (stale_nudged_at IS NULL OR stale_nudged_at<location_at)",
-        (stale_limit, ghost_limit)).fetchall()
-    if stale:
-        stale_ids = [r["user_id"] for r in stale]
-        marks = ",".join("?" * len(stale_ids))
-        db.execute(f"UPDATE drivers SET stale_nudged_at=? WHERE user_id IN ({marks})", [ts(now())] + stale_ids)
-        db.commit()
-        notify_users(db, stale_ids, "📍 Actualisez votre position",
-                     f"Votre position date de plus de {STALE_REMINDER_H} h. Ouvrez Sunrise Space pour l'actualiser, "
-                     f"sinon vous passerez indisponible dans {max(GHOST_AFTER_H - STALE_REMINDER_H, 0)} h.",
-                     tag="stale-pos")
-    rows = db.execute("SELECT user_id FROM drivers WHERE availability='available' AND (location_at IS NULL OR location_at<?)", (ghost_limit,)).fetchall()
+    rows = db.execute(
+        "SELECT user_id FROM drivers WHERE availability='available' "
+        "AND user_id NOT IN (SELECT user_id FROM tokens WHERE expires_at>?)", (ts(),)).fetchall()
     if not rows:
         return
     ids = [r["user_id"] for r in rows]
     for uid in ids:
         db.execute("UPDATE drivers SET availability='unavailable' WHERE user_id=? AND availability='available'", (uid,))
     db.commit()
-    notify_users(db, ids, "Vous êtes passé indisponible", f"Sans position depuis {GHOST_AFTER_H} h. Rouvrez Sunrise Space et repassez « Disponible » pour recevoir des demandes.", tag="ghost")
+    notify_users(db, ids, "Vous êtes passé indisponible", "Votre connexion a pris fin. Rouvrez Sunrise Space et connectez-vous pour recevoir des demandes.", tag="ghost")
 
 
 def driver_profile(db, user_id):
@@ -988,6 +979,8 @@ def login():
         return err("Ce compte est suspendu. Contactez le support.", 403)
     _login_fails.pop(key, None)
     token = issue_token(db, user["id"])
+    if user["role"] == "driver":   # chauffeur validé qui se (re)connecte : « Disponible » d'office
+        db.execute("UPDATE drivers SET availability='available' WHERE user_id=? AND approval='approved' AND availability='unavailable'", (user["id"],))
     db.execute("INSERT INTO login_history(user_id, at, ip, device) VALUES(?,?,?,?)",
                (user["id"], ts(), clean(client_ip(), 60), clean(request.headers.get("User-Agent"), 200)))
     db.execute("DELETE FROM login_history WHERE user_id=? AND id NOT IN "
@@ -1732,12 +1725,11 @@ def push_fcm_remove():
 
 def notify_drivers_of_request(db, rid, lat, lng, wanted, pickup, trip_km=None, est_price=None):
     """Nouvelle demande : on prévient les chauffeurs disponibles à moins de 15 km de leur dernière position connue."""
-    fresh = ts(now() - timedelta(hours=PUSH_DRIVER_MAX_AGE_H))
     rows = db.execute(
         """SELECT d.user_id, d.lat, d.lng, d.availability FROM drivers d JOIN users u ON u.id=d.user_id
            WHERE d.approval='approved' AND d.availability IN ('available','busy') AND u.is_blocked=0
-                 AND d.lat IS NOT NULL AND d.location_at>=?
-                 AND (? = 'any' OR d.vehicle_type=?)""", (fresh, wanted, wanted)).fetchall()
+                 AND d.lat IS NOT NULL
+                 AND (? = 'any' OR d.vehicle_type=?)""", (wanted, wanted)).fetchall()
     cand = []
     for r in rows:
         if r["availability"] == "available":
@@ -3036,8 +3028,8 @@ def admin_stats():
         "drivers_pending": one("SELECT COUNT(*) FROM drivers WHERE approval='pending'"),
         "drivers_approved": one("SELECT COUNT(*) FROM drivers WHERE approval='approved'"),
         "drivers_available_now": one(
-            "SELECT COUNT(*) FROM drivers WHERE approval='approved' AND availability='available' AND location_at>=?",
-            (fresh,)),
+            "SELECT COUNT(*) FROM drivers d JOIN users u ON u.id=d.user_id "
+            "WHERE d.approval='approved' AND d.availability='available' AND u.is_blocked=0"),
         "requests_open": one("SELECT COUNT(*) FROM ride_requests WHERE status='open'"),
         "requests_today": one("SELECT COUNT(*) FROM ride_requests WHERE created_at>=?", (today,)),
         "rides_completed": one("SELECT COUNT(*) FROM ride_requests WHERE status='completed'"),
@@ -3071,17 +3063,16 @@ def admin_map():
     """Carte : chauffeurs et clients connectés (application ouverte) avec leur dernière position connue."""
     db = get_db()
     since = ts(now() - timedelta(minutes=ONLINE_WINDOW_MIN))
-    away_since = ts(now() - timedelta(minutes=DRIVER_AWAY_MIN))
     pos_fresh = ts(now() - timedelta(minutes=LOCATION_TTL_MIN * 3))
     drivers, clients, hidden = [], [], 0
     rows = db.execute(
         """SELECT u.id, u.name, u.phone, u.last_seen_at, d.vehicle_type, d.availability, d.approval, d.lat, d.lng, d.location_at
            FROM users u JOIN drivers d ON d.user_id=u.id
            WHERE u.role='driver' AND u.is_blocked=0
-             AND (u.last_seen_at>=? OR (d.availability IN ('available','busy') AND u.last_seen_at>=?))
-           ORDER BY u.last_seen_at DESC LIMIT 400""", (since, away_since)).fetchall()
+             AND (u.last_seen_at>=? OR d.availability IN ('available','busy'))
+           ORDER BY u.last_seen_at DESC LIMIT 400""", (since,)).fetchall()
     for r in rows:
-        if r["lat"] is None or not r["location_at"] or r["location_at"] < min(pos_fresh, away_since):
+        if r["lat"] is None or not r["location_at"] or (r["availability"] == "unavailable" and r["location_at"] < pos_fresh):
             hidden += 1
             continue
         drivers.append({"id": r["id"], "name": r["name"], "phone": r["phone"], "lat": r["lat"], "lng": r["lng"],
@@ -3107,13 +3098,12 @@ def admin_online():
     """Qui est en ligne : application ouverte (vu il y a moins de 3 min) ; les chauffeurs disponibles restent en ligne 2 h après avoir quitté l'application."""
     db = get_db()
     since = ts(now() - timedelta(minutes=ONLINE_WINDOW_MIN))
-    away_since = ts(now() - timedelta(minutes=DRIVER_AWAY_MIN))
     rows = db.execute(
         """SELECT u.id, u.role, u.name, u.phone, u.last_seen_at, d.vehicle_type, d.availability, d.approval
            FROM users u LEFT JOIN drivers d ON d.user_id=u.id
            WHERE u.role IN ('client','driver') AND u.is_blocked=0
-             AND (u.last_seen_at>=? OR (u.role='driver' AND d.availability IN ('available','busy') AND u.last_seen_at>=?))
-           ORDER BY u.last_seen_at DESC LIMIT 300""", (since, away_since)).fetchall()
+             AND (u.last_seen_at>=? OR (u.role='driver' AND d.availability IN ('available','busy')))
+           ORDER BY u.last_seen_at DESC LIMIT 300""", (since,)).fetchall()
     out = {"clients": [], "drivers": []}
     for r in rows:
         item = {"id": r["id"], "name": r["name"], "phone": r["phone"], "seen_min": minutes_ago(r["last_seen_at"])}
@@ -3175,15 +3165,24 @@ def admin_drivers():
     status = request.args.get("approval", "pending")
     if status not in ("pending", "approved", "rejected", "all"):
         status = "pending"
-    q = """SELECT u.id, u.name, u.phone, u.is_blocked, u.created_at, d.plate, d.vehicle_type, d.moto_model, d.permis,
-                  d.commune, d.whatsapp, d.approval, d.approval_note, d.availability
+    q = """SELECT u.id, u.name, u.phone, u.is_blocked, u.created_at, u.last_seen_at, d.plate, d.vehicle_type, d.moto_model, d.permis,
+                  d.commune, d.whatsapp, d.approval, d.approval_note, d.availability, d.lat, d.location_at
            FROM drivers d JOIN users u ON u.id=d.user_id"""
     params = ()
-    if status != "all":
+    if request.args.get("availability") == "available":   # liste des chauffeurs disponibles
+        q += " WHERE d.approval='approved' AND d.availability='available' AND u.is_blocked=0"
+    elif status != "all":
         q += " WHERE d.approval=?"
         params = (status,)
     q += " ORDER BY u.id DESC LIMIT 200"
-    return jsonify({"drivers": [dict(r) for r in get_db().execute(q, params).fetchall()]})
+    out = []
+    for r in get_db().execute(q, params).fetchall():
+        r = dict(r)
+        r["position_min"] = minutes_ago(r["location_at"]) if r.get("location_at") else None
+        r["seen_min"] = minutes_ago(r["last_seen_at"]) if r.get("last_seen_at") else None
+        r.pop("lat", None); r.pop("location_at", None); r.pop("last_seen_at", None)
+        out.append(r)
+    return jsonify({"drivers": out})
 
 
 @app.post("/api/admin/drivers/<int:uid>/approval")
@@ -3194,8 +3193,10 @@ def admin_driver_approval(uid):
     if decision not in ("approved", "rejected"):
         return err("Décision invalide.")
     db = get_db()
-    cur = db.execute("UPDATE drivers SET approval=?, approval_note=?, availability='unavailable' WHERE user_id=?",
-                     (decision, clean(data.get("note"), 200), uid))
+    # Validé => « Disponible » automatiquement (le chauffeur peut couper l'interrupteur s'il le souhaite).
+    cur = db.execute("UPDATE drivers SET approval=?, approval_note=?, availability=CASE WHEN ?='approved' "
+                     "THEN CASE WHEN availability='busy' THEN 'busy' ELSE 'available' END ELSE 'unavailable' END WHERE user_id=?",
+                     (decision, clean(data.get("note"), 200), decision, uid))
     if cur.rowcount == 0:
         return err("Chauffeur introuvable.", 404)
     db.commit()

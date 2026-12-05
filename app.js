@@ -2196,7 +2196,7 @@ async function driverHome() {
     if (d.approval === 'rejected') banner = `<div class="banner bad"><b>Profil refusé.</b> ${esc(d.approval_note || 'Contactez le support Sunrise Space.')}</div>`;
     const canToggle = d.approval === 'approved' && d.availability !== 'busy';
     const label = { available: 'Disponible', busy: 'Course en cours', unavailable: 'Indisponible' }[d.availability];
-    const hint = { available: 'Vous recevez les demandes des clients proches, même application fermée (notifications activées).', busy: 'Vous restez en ligne : vous pouvez accepter des demandes proches de la destination de votre client.', unavailable: 'Vous ne recevez aucune demande.' }[d.availability];
+    const hint = { available: 'Vous recevez les demandes des clients proches, même application fermée, 24 h/24, tant que vous êtes connecté. Coupez l\'interrupteur pour ne plus en recevoir.', busy: 'Vous restez en ligne : vous pouvez accepter des demandes proches de la destination de votre client.', unavailable: 'Vous ne recevez aucune demande.' }[d.availability];
     if (d.approval === 'approved' && d.availability !== 'unavailable' && PUSH_OK && Notification.permission !== 'granted') banner += '<div class="banner warn"><b>Activez les notifications</b> pour recevoir les demandes même application fermée (onglet Compte).</div>';
     let html = `${banner}<section class="card statuscard ${d.availability}">
       <div class="grow"><p class="tiny muted">Mon statut</p><h2>${label}</h2><p class="muted tiny">${hint}</p><p style="margin-top:6px" id="locbadge">${d.availability === 'unavailable' ? '' : locBadge()}</p></div>
@@ -2533,15 +2533,15 @@ async function adminDrivers() {
   let filter = 'pending';
   $('#main').innerHTML = '<h2>Chauffeurs</h2><div id="ft"></div><div id="dl" class="list cols"></div>';
   async function load() {
-    $('#ft').innerHTML = filterTabs([['pending', 'À valider'], ['approved', 'Validés'], ['rejected', 'Refusés'], ['all', 'Tous']], filter, 'f');
+    $('#ft').innerHTML = filterTabs([['available', '🟢 Disponibles'], ['pending', 'À valider'], ['approved', 'Validés'], ['rejected', 'Refusés'], ['all', 'Tous']], filter, 'f');
     $$('#ft [data-f]').forEach((b) => (b.onclick = () => { filter = b.dataset.f; load(); }));
     try {
-      const { drivers } = await api('/api/admin/drivers?approval=' + filter);
+      const { drivers } = await api(filter === 'available' ? '/api/admin/drivers?availability=available' : '/api/admin/drivers?approval=' + filter);
       const ap = { pending: ['À valider', 'warn'], approved: ['Validé', 'ok'], rejected: ['Refusé', 'bad'] };
       $('#dl').innerHTML = drivers.length ? drivers.map((d) => `<article class="card item">
-        <h3>${esc(d.name)} <span class="chip ${ap[d.approval][1]}">${ap[d.approval][0]}</span>${d.is_blocked ? '<span class="chip bad">Suspendu</span>' : ''}</h3>
+        <h3>${esc(d.name)} <span class="chip ${ap[d.approval][1]}">${ap[d.approval][0]}</span>${d.availability === 'available' ? '<span class="chip ok">🟢 Disponible</span>' : d.availability === 'busy' ? '<span class="chip warn">En course</span>' : ''}${d.is_blocked ? '<span class="chip bad">Suspendu</span>' : ''}</h3>
         <dl class="kv"><dt>Téléphone</dt><dd>${esc(fmtPhone(d.phone))}</dd><dt>Véhicule</dt><dd>${veh(d.vehicle_type).icon} ${esc(veh(d.vehicle_type).label)}${d.moto_model ? ' · ' + esc(d.moto_model) : ''} · ${esc(d.plate)}</dd>
-        <dt>Permis</dt><dd>${esc(d.permis)}</dd><dt>Commune</dt><dd>${esc(d.commune)}</dd></dl>
+        <dt>Permis</dt><dd>${esc(d.permis)}</dd><dt>Commune</dt><dd>${esc(d.commune)}</dd>${d.availability !== 'unavailable' ? `<dt>Position</dt><dd>${d.position_min == null ? 'inconnue (n\'a pas encore ouvert l\'app)' : ago(d.position_min)}</dd>` : ''}</dl>
         <div class="actions">
           ${d.approval !== 'approved' ? `<button class="btn btn-ok btn-sm" data-ap="approved" data-id="${d.id}">${ic('check')} Valider</button>` : ''}
           ${d.approval !== 'rejected' ? `<button class="btn btn-danger btn-sm" data-ap="rejected" data-id="${d.id}">Refuser</button>` : ''}

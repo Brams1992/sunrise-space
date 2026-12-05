@@ -490,9 +490,9 @@ class TestSunrise(Base):
         finally:
             sunrise._deliver = original
 
-    def test_push_stops_after_driver_away_too_long(self):
-        """Un chauffeur « Disponible » reçoit les nouvelles demandes même appli fermée, mais seulement
-        si sa dernière position connue a moins de PUSH_DRIVER_MAX_AGE_H (6 h) : au-delà, on ne le sonne plus."""
+    def test_push_even_if_driver_away_long(self):
+        """Un chauffeur « Disponible » reçoit les nouvelles demandes même appli fermée depuis très longtemps
+        (24 h/24), tant que sa connexion est active."""
         sent = []
         original = sunrise._deliver
         sunrise._deliver = lambda subs, payload: sent.append([x["endpoint"] for x in subs]) if json.loads(payload)["tag"].startswith("req-") else None
@@ -500,22 +500,54 @@ class TestSunrise(Base):
             admin = self.login("0700000000", "admin-secret")
             client, cid = self.register("client", "Awa Koné", "0707070707")
             recent, rid_ = self.register("driver", "Récent", "0501010101")
-            stale, sid_ = self.register("driver", "Parti depuis longtemps", "0502020202")
-            for tok, uid in ((recent, rid_), (stale, sid_)):
+            old, sid_ = self.register("driver", "Parti depuis longtemps", "0502020202")
+            for tok, uid in ((recent, rid_), (old, sid_)):
                 self.call("post", f"/api/admin/drivers/{uid}/approval", admin, json={"decision": "approved"})
                 self.call("post", "/api/driver/location", tok, json={"lat": NEAR[0], "lng": NEAR[1]})
-                self.call("put", "/api/driver/status", tok, json={"availability": "available"})
                 self.call("post", "/api/push/subscribe", tok, json=self._sub("fcm.googleapis.com", str(uid)))
             with sunrise.app.app_context():
                 db = sunrise.get_db()
-                # ce chauffeur a quitté l'application depuis 7 h : hors de la fenêtre de 6 h, plus de notification
                 db.execute("UPDATE drivers SET location_at=? WHERE user_id=?",
-                           (sunrise.ts(sunrise.now() - sunrise.timedelta(hours=7)), sid_))
+                           (sunrise.ts(sunrise.now() - sunrise.timedelta(hours=30)), sid_))
                 db.commit()
             self.call("post", "/api/requests", client, json={"lat": ABIDJAN[0], "lng": ABIDJAN[1], "pickup_text": "Marché"})
-            self.assertEqual(len(sent), 1)   # un seul envoi, et uniquement au chauffeur « récent »
+            self.assertEqual(len(sent), 2)   # les deux sont prévenus, même celui dont la position a 30 h
         finally:
             sunrise._deliver = original
+
+    def test_approval_makes_driver_available_and_admin_lists_them(self):
+        admin = self.login("0700000000", "admin-secret")
+        drv, did = self.register("driver", "Moussa Moto", "0501010101")
+        self.assertEqual(self.call("get", "/api/me", drv).get_json()["driver"]["availability"], "unavailable")
+        self.call("post", f"/api/admin/drivers/{did}/approval", admin, json={"decision": "approved"})
+        self.assertEqual(self.call("get", "/api/me", drv).get_json()["driver"]["availability"], "available")
+        lst = self.call("get", "/api/admin/drivers?availability=available", admin).get_json()["drivers"]
+        self.assertEqual([d["id"] for d in lst], [did])
+        # l'interrupteur coupé par le chauffeur : il sort de la liste
+        self.call("post", "/api/driver/location", drv, json={"lat": NEAR[0], "lng": NEAR[1]})
+        self.call("put", "/api/driver/status", drv, json={"availability": "unavailable"})
+        self.assertEqual(self.call("get", "/api/admin/drivers?availability=available", admin).get_json()["drivers"], [])
+        # refus : indisponible
+        self.call("post", f"/api/admin/drivers/{did}/approval", admin, json={"decision": "rejected"})
+        self.assertEqual(self.call("get", "/api/me", drv).get_json()["driver"]["availability"], "unavailable")
+
+    def test_driver_stays_available_until_logout(self):
+        admin = self.login("0700000000", "admin-secret")
+        drv, did = self.register("driver", "Moussa Moto", "0501010101")
+        self.call("post", f"/api/admin/drivers/{did}/approval", admin, json={"decision": "approved"})
+        self.call("post", "/api/driver/location", drv, json={"lat": NEAR[0], "lng": NEAR[1]})
+        with sunrise.app.app_context():
+            db = sunrise.get_db()
+            db.execute("UPDATE drivers SET location_at=? WHERE user_id=?", ("2000-01-01 00:00:00", did)); db.commit()
+        sunrise._last_sweep[0] = 0
+        self.call("get", "/api/admin/stats", admin)   # plus de « chauffeur fantôme » après 8 h
+        self.assertEqual(self.call("get", "/api/me", drv).get_json()["driver"]["availability"], "available")
+        self.assertEqual(self.call("get", "/api/admin/stats", admin).get_json()["drivers_available_now"], 1)
+        self.call("post", "/api/auth/logout", drv)   # déconnexion : indisponible
+        self.assertEqual(self.call("get", "/api/admin/drivers?availability=available", admin).get_json()["drivers"], [])
+        # il se reconnecte : de nouveau disponible
+        again = self.login("0501010101", "secret1")
+        self.assertEqual(self.call("get", "/api/me", again).get_json()["driver"]["availability"], "available")
 
     def test_rating_and_ghost_drivers(self):
         admin = self.login("0700000000", "admin-secret")
@@ -540,53 +572,15 @@ class TestSunrise(Base):
         self.assertEqual((prof["rating_avg"], prof["rides_done"]), (4.0, 1))
         stats = self.call("get", "/api/admin/stats", admin).get_json()
         self.assertEqual((stats["avg_rating"], stats["rides_week"]), (4.0, 1))
-        # chauffeur fantôme : « Disponible » sans position depuis plus de 8 h -> indisponible
+        # connexion supprimée (session expirée) : « Disponible » -> indisponible
         with sunrise.app.app_context():
             db = sunrise.get_db()
-            db.execute("UPDATE drivers SET location_at=? WHERE user_id=?", ("2000-01-01 00:00:00", did)); db.commit()
+            db.execute("UPDATE drivers SET availability='available' WHERE user_id=?", (did,))
+            db.execute("DELETE FROM tokens WHERE user_id=?", (did,)); db.commit()
         sunrise._last_sweep[0] = 0
         self.call("get", "/api/admin/stats", admin)
-        self.assertEqual(self.call("get", "/api/me", drv).get_json()["driver"]["availability"], "unavailable")
-
-    def test_stale_position_reminder(self):
-        """Sans position depuis plus de 6 h : un seul rappel, tant que le chauffeur ne se reconnecte pas."""
-        admin = self.login("0700000000", "admin-secret")
-        drv, did = self.register("driver", "Moussa Moto", "0501010101")
-        self.call("post", f"/api/admin/drivers/{did}/approval", admin, json={"decision": "approved"})
-        self.call("post", "/api/driver/location", drv, json={"lat": NEAR[0], "lng": NEAR[1]})
-        self.call("put", "/api/driver/status", drv, json={"availability": "available"})
-        sent = []
-        original = sunrise.notify_users
-        sunrise.notify_users = lambda db, ids, title, text, **kw: sent.append((list(ids), kw.get("tag")))
-        def sweep():
-            sunrise._last_sweep[0] = 0
-            self.call("get", "/api/admin/stats", admin)
-        def set_age(hours):
-            with sunrise.app.app_context():
-                db = sunrise.get_db()
-                at = sunrise.ts(sunrise.now() - sunrise.timedelta(hours=hours))
-                db.execute("UPDATE drivers SET location_at=? WHERE user_id=?", (at, did)); db.commit()
-        try:
-            sweep()
-            self.assertEqual(sent, [])                      # position récente : rien
-            set_age(5)
-            sweep()
-            self.assertEqual(sent, [])                      # 5 h : pas encore
-            set_age(7)
-            sweep(); sweep()
-            self.assertEqual(sent, [([did], "stale-pos")])   # 7 h : un seul rappel
-            self.assertEqual(self.call("get", "/api/me", drv).get_json()["driver"]["availability"], "available")
-            sent.clear()
-            self.call("post", "/api/driver/location", drv, json={"lat": NEAR[0], "lng": NEAR[1]})
-            with sunrise.app.app_context():       # le rappel précédent date d'avant cette nouvelle position
-                db = sunrise.get_db()
-                db.execute("UPDATE drivers SET stale_nudged_at=? WHERE user_id=?",
-                           (sunrise.ts(sunrise.now() - sunrise.timedelta(hours=20)), did)); db.commit()
-            set_age(6.5)
-            sweep()
-            self.assertEqual(sent, [([did], "stale-pos")])   # nouvelle période sans position : nouveau rappel
-        finally:
-            sunrise.notify_users = original
+        with sunrise.app.app_context():
+            self.assertEqual(sunrise.get_db().execute("SELECT availability FROM drivers WHERE user_id=?", (did,)).fetchone()[0], "unavailable")
 
     def test_trash_and_safety_copies(self):
         admin = self.login("0700000000", "admin-secret")
